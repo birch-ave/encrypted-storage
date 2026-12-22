@@ -1,0 +1,41 @@
+{
+  "$schema": "./node_modules/@angular/cli/lib/config/schema.json",
+  "version": 1,
+  "newProjectRoot": "projects",
+  "projects": {
+    "encrypted-storage": {
+      "projectType": "library",
+      "root": "projects/encrypted-storage",
+      "sourceRoot": "projects/encrypted-storage/src",
+      "prefix": "es",
+      "architect": {
+        "build": {
+          "builder": "@angular/build:ng-packagr",
+          "configurations": {
+            "production": {
+              "tsConfig": "projects/encrypted-storage/tsconfig.lib.prod.json"
+            },
+            "development": {
+              "tsConfig": "projects/encrypted-storage/tsconfig.lib.json"
+            }
+          },
+          "defaultConfiguration": "production"
+        },
+        "test": {
+          "builder": "@angular/build:unit-test",
+          "options": {
+            "tsConfig": "projects/encrypted-storage/tsconfig.spec.json",
+            "include": [
+              "**/*.spec.ts",
+              "../local-file-vault/src/**/*.spec.ts",
+              "../export-archive/src/**/*.spec.ts"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "cli": {
+    "analytics": false
+  }
+}

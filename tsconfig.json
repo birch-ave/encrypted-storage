@@ -1,0 +1,43 @@
+{
+  "compileOnSave": false,
+  "compilerOptions": {
+    "paths": {
+      "@birch-ave/encrypted-storage": [
+        "./projects/encrypted-storage/src/public-api.ts"
+      ],
+      "@birch-ave/encrypted-storage/local-file-vault": [
+        "./projects/encrypted-storage/local-file-vault/src/public-api.ts"
+      ],
+      "@birch-ave/encrypted-storage/export-archive": [
+        "./projects/encrypted-storage/export-archive/src/public-api.ts"
+      ]
+    },
+    "strict": true,
+    "noImplicitOverride": true,
+    "noPropertyAccessFromIndexSignature": true,
+    "noImplicitReturns": true,
+    "noFallthroughCasesInSwitch": true,
+    "skipLibCheck": true,
+    "isolatedModules": true,
+    "experimentalDecorators": true,
+    "importHelpers": true,
+    "target": "ES2022",
+    "module": "preserve"
+  },
+  "angularCompilerOptions": {
+    "enableI18nLegacyMessageIdFormat": false,
+    "strictInjectionParameters": true,
+    "strictInputAccessModifiers": true,
+    "typeCheckHostBindings": true,
+    "strictTemplates": true
+  },
+  "files": [],
+  "references": [
+    {
+      "path": "./projects/encrypted-storage/tsconfig.lib.json"
+    },
+    {
+      "path": "./projects/encrypted-storage/tsconfig.spec.json"
+    }
+  ]
+}

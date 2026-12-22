@@ -1,0 +1,41 @@
+{
+  "name": "encrypted-storage-workspace",
+  "private": true,
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=22.22.2"
+  },
+  "scripts": {
+    "build": "ng build encrypted-storage && node scripts/copy-package-files.mjs",
+    "test": "ng test encrypted-storage --watch=false"
+  },
+  "prettier": {
+    "printWidth": 100,
+    "singleQuote": true
+  },
+  "dependencies": {
+    "@angular/common": "^22.3.2",
+    "@angular/core": "^22.3.2",
+    "@capacitor/app": "^8.1.1",
+    "@capacitor/browser": "^8.0.4",
+    "@capacitor/core": "^8.6.2",
+    "@capacitor/filesystem": "^8.1.2",
+    "idb": "^8.0.3",
+    "hash-wasm": "4.12.0",
+    "@zip.js/zip.js": "^2.25.1",
+    "tslib": "^2.3.0"
+  },
+  "devDependencies": {
+    "@angular/build": "^22.3.0",
+    "@angular/cli": "^22.3.0",
+    "@angular/compiler": "^22.3.2",
+    "@angular/compiler-cli": "^22.3.2",
+    "@angular/platform-browser": "^22.3.2",
+    "@types/node": "^25.6.2",
+    "jsdom": "^27.1.0",
+    "ng-packagr": "^22.3.0",
+    "rxjs": "~7.8.0",
+    "typescript": "~6.0.3",
+    "vitest": "^4.0.8"
+  }
+}

@@ -1,0 +1,962 @@
+import { TestBed } from '@angular/core/testing';
+import { vi } from 'vitest';
+import { BackupService } from './backup.service';
+import { BackupEngine } from './backup-engine';
+import { copyBackupIntoVault } from './restore-copy';
+import { STALE_AFTER_MS } from './backup.types';
+
+/** Mirrors CLOCK_TICK_MS in backup.service.ts. */
+const CLOCK_TICK_MS = 60_000;
+
+/** The stable id of the vault under test (`vaultIdOf`), which manifests are keyed by. */
+const VAULT_ID = 'vault-id-primary';
+import { PersistenceService } from '@birch-ave/encrypted-storage/local-file-vault';
+import { StorageService } from '../storage/storage.service';
+import { StorageProvider, ProviderConfig } from '../storage/storage-provider';
+import { DriveAccessRevokedError } from '../storage/providers/google/gdrive-api.service';
+import { VaultBackup } from '../vault.types';
+import { InMemoryDirectoryHandle } from './__test__/in-memory-fs';
+
+/**
+ * Fakes used across these tests. `BackupService` interacts with:
+ *   - `PersistenceService` for manifest get/set
+ *   - `StorageService.get(type)` to resolve a provider
+ *   - `provider.restore(config)` to get a `FileSystemDirectoryHandle`
+ *   - `navigator.onLine` plus 'online'/'offline' window events
+ */
+
+class FakePersistence {
+  store = new Map<string, unknown>();
+  async get<T>(key: string): Promise<T | undefined> {
+    return this.store.get(key) as T | undefined;
+  }
+  async set<T>(key: string, value: T): Promise<void> {
+    this.store.set(key, value);
+  }
+  async del(key: string): Promise<void> {
+    this.store.delete(key);
+  }
+}
+
+class FakeStorageProvider implements StorageProvider {
+  readonly type: string;
+  readonly displayName = 'Fake';
+  readonly crossDevice = true;
+
+  #dir: InMemoryDirectoryHandle;
+  /** When non-null, `restore()` rejects with this — simulates auth or network error. */
+  restoreError: Error | null = null;
+
+  constructor(type: string, dir: InMemoryDirectoryHandle) {
+    this.type = type;
+    this.#dir = dir;
+  }
+
+  async connect(): Promise<FileSystemDirectoryHandle> {
+    return this.#dir as unknown as FileSystemDirectoryHandle;
+  }
+
+  async restore(_config: ProviderConfig): Promise<FileSystemDirectoryHandle> {
+    if (this.restoreError) throw this.restoreError;
+    return this.#dir as unknown as FileSystemDirectoryHandle;
+  }
+
+  serialize(_handle: FileSystemDirectoryHandle): ProviderConfig {
+    return { name: this.#dir.name };
+  }
+
+  isSameVault(a: ProviderConfig, b: ProviderConfig): boolean {
+    return a['name'] === b['name'];
+  }
+
+  async deleteVaultData(): Promise<void> {
+    /* no-op */
+  }
+}
+
+class FakeStorageService {
+  #providers = new Map<string, StorageProvider>();
+  register(p: StorageProvider): void {
+    this.#providers.set(p.type, p);
+  }
+  get(type: string): StorageProvider {
+    const p = this.#providers.get(type);
+    if (!p) throw new Error(`Unknown storage provider: ${type}`);
+    return p;
+  }
+}
+
+function setOnline(online: boolean) {
+  Object.defineProperty(window.navigator, 'onLine', {
+    configurable: true,
+    get: () => online,
+  });
+}
+
+describe('BackupService', () => {
+  let service: BackupService;
+  let persistence: FakePersistence;
+  let storage: FakeStorageService;
+  let primary: InMemoryDirectoryHandle;
+  let backupDir: InMemoryDirectoryHandle;
+  let provider: FakeStorageProvider;
+
+  beforeEach(() => {
+    persistence = new FakePersistence();
+    storage = new FakeStorageService();
+    primary = new InMemoryDirectoryHandle('vault-primary');
+    backupDir = new InMemoryDirectoryHandle('backup-1');
+    provider = new FakeStorageProvider('fake', backupDir);
+    storage.register(provider);
+    setOnline(true);
+
+    TestBed.configureTestingModule({
+      providers: [
+        BackupService,
+        { provide: PersistenceService, useValue: persistence },
+        { provide: StorageService, useValue: storage },
+      ],
+    });
+    service = TestBed.inject(BackupService);
+  });
+
+  afterEach(() => {
+    service.stop();
+    vi.useRealTimers();
+  });
+
+  function backup(type = 'fake'): VaultBackup {
+    return { providerType: type, providerConfig: { name: 'backup-1' } };
+  }
+
+  it('initialize with no backups leaves providerStates empty', async () => {
+    await service.initialize(primary as unknown as FileSystemDirectoryHandle, VAULT_ID, []);
+    expect(service.providerStates()).toEqual([]);
+    expect(service.isBackingUp()).toBe(false);
+  });
+
+  it('addEngine registers a provider entry in idle state', async () => {
+    await service.initialize(primary as unknown as FileSystemDirectoryHandle, VAULT_ID, []);
+    await service.addEngine(primary as unknown as FileSystemDirectoryHandle, VAULT_ID, backup());
+
+    const states = service.providerStates();
+    expect(states).toHaveLength(1);
+    expect(states[0]).toMatchObject({ providerType: 'fake', status: 'idle' });
+  });
+
+  it('runBackup pushes new primary files to the backup and persists the manifest', async () => {
+    primary.addFile('doc.enc', 'hello');
+    await service.initialize(primary as unknown as FileSystemDirectoryHandle, VAULT_ID, [backup()]);
+
+    await service.runBackup();
+
+    expect(await backupDir.readFile('doc.enc')).toBe('hello');
+    const states = service.providerStates();
+    expect(states[0].status).toBe('idle');
+    expect(states[0].lastSynced).toBeTruthy();
+
+    const manifestKey = `backup-manifest-${VAULT_ID}-fake`;
+    const persisted = persistence.store.get(manifestKey) as { files: Record<string, unknown> } | undefined;
+    expect(persisted).toBeDefined();
+    expect(persisted!.files['doc.enc']).toBeDefined();
+  });
+
+  it('runBackup reports no local change when the run only pushed', async () => {
+    primary.addFile('doc.enc', 'hello');
+    await service.initialize(primary as unknown as FileSystemDirectoryHandle, VAULT_ID, [backup()]);
+
+    expect(await service.runBackup()).toBe(false);
+  });
+
+  it('runBackup reports a local change when it pulled a file into the vault', async () => {
+    // What the caller does with this: a pulled file means the vault's own
+    // manifest may now list documents the open session has never read, so it
+    // has to reload rather than keep showing the list it unlocked with.
+    backupDir.addFile('from-peer.enc', 'hello');
+    await service.initialize(primary as unknown as FileSystemDirectoryHandle, VAULT_ID, [backup()]);
+
+    expect(await service.runBackup()).toBe(true);
+    expect(await primary.readFile('from-peer.enc')).toBe('hello');
+  });
+
+  it('runBackup with a provider type runs only that provider', async () => {
+    // The first sync right after connecting a destination targets one provider,
+    // so the others must stay untouched.
+    const otherDir = new InMemoryDirectoryHandle('backup-2');
+    storage.register(new FakeStorageProvider('other', otherDir));
+    primary.addFile('doc.enc', 'hello');
+    await service.initialize(primary as unknown as FileSystemDirectoryHandle, VAULT_ID, [
+      backup(),
+      { providerType: 'other', providerConfig: { name: 'backup-2' } },
+    ]);
+
+    await service.runBackup('other');
+
+    expect(await otherDir.readFile('doc.enc')).toBe('hello');
+    expect(backupDir.hasFile('doc.enc')).toBe(false);
+    expect(service.providerStates().find(s => s.providerType === 'other')?.lastSynced).toBeTruthy();
+    expect(service.providerStates().find(s => s.providerType === 'fake')?.lastSynced).toBeNull();
+  });
+
+  it('runBackup marks all providers offline when navigator is offline', async () => {
+    setOnline(false);
+    primary.addFile('doc.enc', 'hello');
+    await service.initialize(primary as unknown as FileSystemDirectoryHandle, VAULT_ID, [backup()]);
+
+    await service.runBackup();
+
+    expect(service.providerStates()[0].status).toBe('offline');
+    expect(backupDir.hasFile('doc.enc')).toBe(false);
+  });
+
+  it('runBackup is a no-op while another run is in progress', async () => {
+    primary.addFile('doc.enc', 'hello');
+    await service.initialize(primary as unknown as FileSystemDirectoryHandle, VAULT_ID, [backup()]);
+
+    const first = service.runBackup();
+    // Immediately fire a second call while the first is still pending —
+    // the guard should make it return without scheduling another sync.
+    const second = service.runBackup();
+    await Promise.all([first, second]);
+
+    expect(await backupDir.readFile('doc.enc')).toBe('hello');
+    expect(service.providerStates()[0].status).toBe('idle');
+  });
+
+  it('runBackup sets access-revoked status when the directory walk throws DriveAccessRevokedError', async () => {
+    // BackupEngine.sync() catches per-file errors but lets directory-listing
+    // errors propagate, so we make the backup dir's async iterator throw.
+    const exploding = new InMemoryDirectoryHandle('explode');
+    (exploding as any)[Symbol.asyncIterator] = async function* () {
+      throw new DriveAccessRevokedError(401, 'revoked');
+      // eslint-disable-next-line @typescript-eslint/no-unreachable
+      yield;
+    };
+    storage.register(new FakeStorageProvider('exploding', exploding));
+
+    await service.initialize(primary as unknown as FileSystemDirectoryHandle, VAULT_ID, []);
+    await service.addEngine(primary as unknown as FileSystemDirectoryHandle, VAULT_ID, {
+      providerType: 'exploding',
+      providerConfig: { name: 'explode' },
+    });
+
+    primary.addFile('doc.enc', 'hello');
+    await service.runBackup();
+
+    const state = service.providerStates().find(s => s.providerType === 'exploding');
+    expect(state?.status).toBe('access-revoked');
+  });
+
+  it('runBackup sets error status when the engine reports per-file failures', async () => {
+    // Provider returns a backup dir whose getFileHandle throws — engine catches
+    // per-file errors and pushes them into result.errors, which makes the
+    // service flip the entry to 'error'.
+    const flakey = new InMemoryDirectoryHandle('flakey');
+    flakey.getFileHandle = (async () => {
+      throw new Error('write failed');
+    }) as unknown as InMemoryDirectoryHandle['getFileHandle'];
+    storage.register(new FakeStorageProvider('flakey', flakey));
+
+    await service.initialize(primary as unknown as FileSystemDirectoryHandle, VAULT_ID, []);
+    await service.addEngine(primary as unknown as FileSystemDirectoryHandle, VAULT_ID, {
+      providerType: 'flakey',
+      providerConfig: { name: 'flakey' },
+    });
+
+    primary.addFile('doc.enc', 'hello');
+    await service.runBackup();
+
+    const state = service.providerStates().find(s => s.providerType === 'flakey');
+    expect(state?.status).toBe('error');
+  });
+
+  it('keeps a local-folder error across an offline/online cycle (no laundering to idle)', async () => {
+    // A local-folder backup's health is independent of the network. A genuine
+    // error must survive a connectivity blip so the reconnect prompt keeps
+    // showing — previously an 'online' event reset it to 'idle' ("Backed up")
+    // with no way to reconnect.
+    const lostFolder = new InMemoryDirectoryHandle('folder');
+    lostFolder.getFileHandle = (async () => {
+      throw new Error('backup folder no longer reachable');
+    }) as unknown as InMemoryDirectoryHandle['getFileHandle'];
+    storage.register(new FakeStorageProvider('local', lostFolder));
+
+    await service.initialize(primary as unknown as FileSystemDirectoryHandle, VAULT_ID, []);
+    await service.addEngine(primary as unknown as FileSystemDirectoryHandle, VAULT_ID, {
+      providerType: 'local',
+      providerConfig: { name: 'folder' },
+    });
+
+    primary.addFile('doc.enc', 'hello');
+    await service.runBackup();
+    expect(service.providerStates().find(s => s.providerType === 'local')?.status).toBe('error');
+
+    // A network drop and recovery must not touch a local-folder backup.
+    setOnline(false);
+    window.dispatchEvent(new Event('offline'));
+    setOnline(true);
+    window.dispatchEvent(new Event('online'));
+
+    expect(service.providerStates().find(s => s.providerType === 'local')?.status).toBe('error');
+  });
+
+  it('a local-folder backup still runs while offline (connectivity is irrelevant to it)', async () => {
+    storage.register(new FakeStorageProvider('local', backupDir));
+    setOnline(false);
+    primary.addFile('doc.enc', 'hello');
+    await service.initialize(primary as unknown as FileSystemDirectoryHandle, VAULT_ID, []);
+    await service.addEngine(primary as unknown as FileSystemDirectoryHandle, VAULT_ID, backup('local'));
+
+    await service.runBackup();
+
+    expect(await backupDir.readFile('doc.enc')).toBe('hello');
+    expect(service.providerStates().find(s => s.providerType === 'local')?.status).toBe('idle');
+  });
+
+  it('addEngine clears an auth-required placeholder once the destination opens', async () => {
+    // What a cloud provider whose token could not be activated at unlock leaves
+    // behind: a status, no engine. Re-authenticating has to replace it, or the
+    // Re-authenticate button stays on screen however often the user presses it.
+    await service.initialize(primary as unknown as FileSystemDirectoryHandle, VAULT_ID, []);
+    service.setProviderStatus('fake', 'auth-required');
+    expect(service.providerStates()[0].status).toBe('auth-required');
+
+    const added = await service.addEngine(primary as unknown as FileSystemDirectoryHandle, VAULT_ID, backup());
+
+    expect(added).toBe(true);
+    expect(service.providerStates()).toHaveLength(1);
+    expect(service.providerStates()[0]).toMatchObject({ providerType: 'fake', status: 'idle' });
+  });
+
+  it('initialize gives an auth-required provider the date of its last backup', async () => {
+    // A restored vault is in step with its backup the moment it lands. A
+    // sign-in that has to be redone must not also claim it was never backed up.
+    await service.seedManifest(VAULT_ID, 'google', {});
+    await service.initialize(primary as unknown as FileSystemDirectoryHandle, VAULT_ID, [], {}, [
+      'google',
+    ]);
+
+    const [state] = service.providerStates();
+    expect(state).toMatchObject({ providerType: 'google', status: 'auth-required' });
+    expect(state.lastSynced).toBeTruthy();
+    expect(service.freshness().state).not.toBe('never');
+    expect(service.freshness().lastSynced).toBe(state.lastSynced);
+  });
+
+  it('initialize leaves lastSynced empty for an auth-required provider never backed up', async () => {
+    await service.initialize(primary as unknown as FileSystemDirectoryHandle, VAULT_ID, [], {}, [
+      'google',
+    ]);
+
+    expect(service.providerStates()[0]).toMatchObject({ status: 'auth-required', lastSynced: null });
+    expect(service.freshness().state).toBe('never');
+  });
+
+  it('initialize keeps the last backup date of a local folder it cannot open', async () => {
+    const lost = new FakeStorageProvider('local', backupDir);
+    lost.restoreError = new Error('folder gone');
+    storage.register(lost);
+    await service.seedManifest(VAULT_ID, 'local', {});
+
+    await service.initialize(primary as unknown as FileSystemDirectoryHandle, VAULT_ID, [backup('local')]);
+
+    const [state] = service.providerStates();
+    expect(state).toMatchObject({ providerType: 'local', status: 'auth-required' });
+    expect(state.lastSynced).toBeTruthy();
+  });
+
+  it('addEngine reports failure and leaves auth-required in place', async () => {
+    await service.initialize(primary as unknown as FileSystemDirectoryHandle, VAULT_ID, []);
+    service.setProviderStatus('fake', 'auth-required');
+    provider.restoreError = new Error('auth required');
+
+    const added = await service.addEngine(primary as unknown as FileSystemDirectoryHandle, VAULT_ID, backup());
+
+    expect(added).toBe(false);
+    expect(service.providerStates()[0].status).toBe('auth-required');
+  });
+
+  it('addEngine then removeEngine removes the provider state', async () => {
+    await service.initialize(primary as unknown as FileSystemDirectoryHandle, VAULT_ID, []);
+    await service.addEngine(primary as unknown as FileSystemDirectoryHandle, VAULT_ID, backup());
+    expect(service.providerStates()).toHaveLength(1);
+
+    await service.removeEngine('fake');
+    expect(service.providerStates()).toHaveLength(0);
+  });
+
+  it('initialize swallows provider.restore() errors and skips that engine', async () => {
+    provider.restoreError = new Error('auth required');
+
+    await service.initialize(primary as unknown as FileSystemDirectoryHandle, VAULT_ID, [backup()]);
+
+    // Failed restore => no entry registered, runBackup is a no-op.
+    expect(service.providerStates()).toEqual([]);
+    await service.runBackup();
+    expect(backupDir.hasFile('doc.enc')).toBe(false);
+  });
+
+  // -------------------------------------------------------------------------
+  // Freshness
+  // -------------------------------------------------------------------------
+
+  describe('freshness', () => {
+    const asHandle = (d: InMemoryDirectoryHandle) => d as unknown as FileSystemDirectoryHandle;
+
+    it('is unknown before anything is configured', () => {
+      expect(service.freshness().state).toBe('unknown');
+    });
+
+    it('is never while a destination has not completed a backup', async () => {
+      primary.addFile('doc.enc', 'hello');
+      await service.initialize(asHandle(primary), VAULT_ID, [backup()]);
+
+      expect(service.freshness().state).toBe('never');
+    });
+
+    it('is clean right after a successful run', async () => {
+      primary.addFile('doc.enc', 'hello');
+      await service.initialize(asHandle(primary), VAULT_ID, [backup()]);
+
+      await service.runBackup();
+
+      const fresh = service.freshness();
+      expect(fresh.state).toBe('clean');
+      expect(fresh.pendingCount).toBe(0);
+      expect(fresh.lastSynced).toBeTruthy();
+      expect(fresh.checkedAt).toBeTruthy();
+    });
+
+    describe('after a restore', () => {
+      const write = async (handle: FileSystemFileHandle, data: ArrayBuffer) => {
+        const writable = await handle.createWritable();
+        await writable.write(data);
+        await writable.close();
+      };
+
+      async function restore() {
+        backupDir.addFile('vault.json', '{"version":1}');
+        backupDir.addFile('gdrive-token.enc', 'device-only');
+        (await backupDir.getDirectoryHandle('docs', { create: true })).addFile('a.enc', 'hello');
+
+        const copied = await copyBackupIntoVault(asHandle(backupDir), asHandle(primary), write);
+        await service.seedManifest(VAULT_ID, 'fake', copied);
+        return copied;
+      }
+
+      it('copies every file but records only the ones a backup tracks', async () => {
+        const copied = await restore();
+
+        expect(await primary.readFile('vault.json')).toBe('{"version":1}');
+        expect(await primary.readFile('gdrive-token.enc')).toBe('device-only');
+        expect(await (await primary.getDirectoryHandle('docs')).readFile('a.enc')).toBe('hello');
+        expect(Object.keys(copied).sort()).toEqual(['docs/a.enc', 'vault.json']);
+      });
+
+      it('opens as clean, with nothing pending on either side', async () => {
+        await restore();
+
+        await service.initialize(asHandle(primary), VAULT_ID, [backup()]);
+        await service.checkFreshness({ includeRemote: true });
+
+        const fresh = service.freshness();
+        expect(fresh.state).toBe('clean');
+        expect(fresh.pendingCount).toBe(0);
+        expect(fresh.lastSynced).toBeTruthy();
+        expect(service.driftByProvider()['fake']).toMatchObject({ localPending: 0, remotePending: 0 });
+      });
+
+      it('still notices a change made after the restore', async () => {
+        await restore();
+        primary.addFile('new.enc', 'fresh');
+
+        await service.initialize(asHandle(primary), VAULT_ID, [backup()]);
+        await service.checkFreshness({ includeRemote: true });
+
+        expect(service.freshness()).toMatchObject({ state: 'pending', pendingCount: 1 });
+      });
+    });
+
+    it('is pending once the vault changes after a backup', async () => {
+      primary.addFile('doc.enc', 'hello');
+      await service.initialize(asHandle(primary), VAULT_ID, [backup()]);
+      await service.runBackup();
+
+      primary.addFile('another.enc', 'fresh');
+      await service.checkFreshness({ includeRemote: true });
+
+      const fresh = service.freshness();
+      expect(fresh.state).toBe('pending');
+      expect(fresh.pendingCount).toBe(1);
+      expect(fresh.oldestPendingAt).toBeTruthy();
+    });
+
+    it('escalates to stale once the pending change ages past the threshold', async () => {
+      // Fake timers must be installed before initialize(), so the service's
+      // internal clock tick is a fake interval we can drive.
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+
+      primary.addFile('doc.enc', 'hello');
+      await service.initialize(asHandle(primary), VAULT_ID, [backup()]);
+      await service.runBackup();
+      primary.addFile('another.enc', 'fresh');
+      await service.checkFreshness({ includeRemote: true });
+      expect(service.freshness().state).toBe('pending');
+
+      // Advancing moves the clock *and* fires the tick, which is what lets the
+      // computed re-read it — without the tick a pending backup would never age.
+      vi.advanceTimersByTime(STALE_AFTER_MS + CLOCK_TICK_MS);
+
+      expect(service.freshness().state).toBe('stale');
+    });
+
+    it('counts a backup-side deletion as pending', async () => {
+      primary.addFile('doc.enc', 'hello');
+      await service.initialize(asHandle(primary), VAULT_ID, [backup()]);
+      await service.runBackup();
+
+      await backupDir.removeEntry('doc.enc');
+      await service.checkFreshness({ includeRemote: true });
+
+      expect(service.freshness().pendingCount).toBe(1);
+    });
+
+    it('resets to unknown on stop', async () => {
+      primary.addFile('doc.enc', 'hello');
+      await service.initialize(asHandle(primary), VAULT_ID, [backup()]);
+      await service.runBackup();
+      expect(service.freshness().state).toBe('clean');
+
+      service.stop();
+
+      expect(service.freshness().state).toBe('unknown');
+      expect(service.freshness().checkedAt).toBeNull();
+    });
+  });
+
+  describe('freshness while offline', () => {
+    const asHandle = (d: InMemoryDirectoryHandle) => d as unknown as FileSystemDirectoryHandle;
+
+    /** A cloud-ish provider: anything that isn't 'local' needs the network. */
+    function cloudBackup(): VaultBackup {
+      return { providerType: 'google', providerConfig: { name: 'backup-1' } };
+    }
+
+    beforeEach(() => {
+      storage.register(new FakeStorageProvider('google', backupDir));
+    });
+
+    it('never touches the backup side and reports the local truth', async () => {
+      primary.addFile('doc.enc', 'hello');
+      await service.initialize(asHandle(primary), VAULT_ID, [cloudBackup()]);
+      await service.runBackup();
+
+      setOnline(false);
+      window.dispatchEvent(new Event('offline'));
+
+      // A backup-side deletion is invisible offline, but a local addition is not.
+      await backupDir.removeEntry('doc.enc');
+      primary.addFile('another.enc', 'fresh');
+      await service.checkFreshness({ includeRemote: true });
+
+      expect(service.isOffline()).toBe(true);
+      expect(service.driftByProvider()['google'].localPending).toBe(1);
+      // The deletion went unseen — the last known remote answer is carried
+      // forward rather than re-measured or discarded.
+      expect(service.driftByProvider()['google'].remotePending).toBe(0);
+    });
+
+    it('does not turn being offline into a fault', async () => {
+      primary.addFile('doc.enc', 'hello');
+      await service.initialize(asHandle(primary), VAULT_ID, [cloudBackup()]);
+      await service.runBackup();
+
+      setOnline(false);
+      window.dispatchEvent(new Event('offline'));
+      await service.checkFreshness({ includeRemote: true });
+
+      // 'offline' is a provider status, never a freshness state, and never an error.
+      expect(service.freshness().state).toBe('clean');
+      expect(service.providerStates()[0].status).toBe('offline');
+    });
+
+    it('runs the deferred unlock probe once when connectivity returns', async () => {
+      primary.addFile('doc.enc', 'hello');
+      setOnline(false);
+
+      // Unlock offline: the probe is skipped, so backup-side drift is unknown.
+      await service.initialize(asHandle(primary), VAULT_ID, [cloudBackup()]);
+      await service.checkFreshness({ includeRemote: true });
+      expect(service.driftByProvider()['google'].remotePending).toBeNull();
+
+      setOnline(true);
+      window.dispatchEvent(new Event('online'));
+      // The handler fires the probe without awaiting it; checkFreshness()
+      // coalesces onto the in-flight one, so this waits for exactly that probe.
+      await service.checkFreshness({ includeRemote: true });
+
+      expect(service.driftByProvider()['google'].remotePending).not.toBeNull();
+    });
+
+    it('does not walk the remote for a provider with an auth fault', async () => {
+      primary.addFile('doc.enc', 'hello');
+      await service.initialize(asHandle(primary), VAULT_ID, [cloudBackup()]);
+      await service.runBackup();
+      service.setProviderStatus('google', 'auth-required');
+
+      await backupDir.removeEntry('doc.enc');
+      await service.checkFreshness({ includeRemote: true });
+
+      // A probe must never launder an auth fault into something else, and must
+      // not have reached the backup side to notice the deletion.
+      expect(service.providerStates()[0].status).toBe('auth-required');
+      expect(service.driftByProvider()['google'].remotePending).toBe(0);
+    });
+
+    it('re-measures the backup side after a run, so a cleared count actually clears', async () => {
+      primary.addFile('doc.enc', 'hello');
+      await service.initialize(asHandle(primary), VAULT_ID, [cloudBackup()]);
+      await service.runBackup();
+
+      // Drift the backup side behind the app's back, then let the probe see it.
+      await backupDir.removeEntry('doc.enc');
+      await service.checkFreshness({ includeRemote: true });
+      expect(service.driftByProvider()['google'].remotePending).toBe(1);
+
+      // The run restores it. A local-only recheck would carry the stale 1
+      // forward for ever — the "2 not backed up that never goes away".
+      await service.runBackup();
+
+      expect(service.driftByProvider()['google'].remotePending).toBe(0);
+      expect(service.freshness().pendingCount).toBe(0);
+      expect(service.freshness().state).toBe('clean');
+    });
+
+    it('names the files behind the count', async () => {
+      primary.addFile('doc.enc', 'hello');
+      await service.initialize(asHandle(primary), VAULT_ID, [cloudBackup()]);
+      await service.runBackup();
+
+      primary.addFile('fresh.enc', 'new');
+      await service.checkFreshness({ includeRemote: true });
+
+      expect(service.driftByProvider()['google'].items).toEqual([
+        { path: 'fresh.enc', side: 'local', reason: 'added', blocked: false },
+      ]);
+    });
+
+    it('keeps the last known remote reasons through a local-only recheck', async () => {
+      primary.addFile('doc.enc', 'hello');
+      await service.initialize(asHandle(primary), VAULT_ID, [cloudBackup()]);
+      await service.runBackup();
+
+      await backupDir.removeEntry('doc.enc');
+      await service.checkFreshness({ includeRemote: true });
+
+      setOnline(false);
+      window.dispatchEvent(new Event('offline'));
+      primary.addFile('fresh.enc', 'new');
+      await service.checkFreshness({ includeRemote: true });
+
+      const items = service.driftByProvider()['google'].items;
+      expect(items).toContainEqual(
+        expect.objectContaining({ path: 'doc.enc', side: 'remote', reason: 'removed' }),
+      );
+      expect(items).toContainEqual(
+        expect.objectContaining({ path: 'fresh.enc', side: 'local', reason: 'added' }),
+      );
+    });
+
+    it('a local-folder destination is probed in full even with no connectivity', async () => {
+      storage.register(new FakeStorageProvider('local', backupDir));
+      primary.addFile('doc.enc', 'hello');
+      setOnline(false);
+
+      await service.initialize(asHandle(primary), VAULT_ID, [backup('local')]);
+      await service.checkFreshness({ includeRemote: true });
+
+      // A folder on disk doesn't care about the network.
+      expect(service.driftByProvider()['local'].remotePending).not.toBeNull();
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // Manifests are the vault's, by id — not its folder's, by name
+  // -------------------------------------------------------------------------
+
+  describe('manifest keys', () => {
+    const asHandle = (d: InMemoryDirectoryHandle) => d as unknown as FileSystemDirectoryHandle;
+    const VAULT_JSON = '{"version":3}';
+
+    /** A vault folder called "Papers" — the name both vaults below share. */
+    function papers(): InMemoryDirectoryHandle {
+      const dir = new InMemoryDirectoryHandle('Papers');
+      dir.addFile('vault.json', VAULT_JSON);
+      return dir;
+    }
+
+    it("keeps two same-named vaults apart; a run on B never deletes on A's base", async () => {
+      const vaultA = papers();
+      const docsA = await vaultA.getDirectoryHandle('docs', { create: true });
+      docsA.addFile('x.enc', 'from A');
+      const backupA = new InMemoryDirectoryHandle('backup-a');
+      storage.register(new FakeStorageProvider('fake', backupA));
+
+      await service.initialize(asHandle(vaultA), 'id-a', [backup()]);
+      await service.runBackup();
+      service.stop();
+
+      // Vault B: same folder name, same provider, its own backup folder, which
+      // so far holds only the descriptor. Its docs/x.enc is in A's base but not
+      // on B's backup — read against A's manifest that is "deleted on the
+      // backup", and the run would delete it from B.
+      const vaultB = papers();
+      const docsB = await vaultB.getDirectoryHandle('docs', { create: true });
+      docsB.addFile('x.enc', 'from B');
+      const backupB = new InMemoryDirectoryHandle('backup-b');
+      backupB.addFile('vault.json', VAULT_JSON);
+      storage.register(new FakeStorageProvider('fake', backupB));
+
+      await service.initialize(asHandle(vaultB), 'id-b', [backup()]);
+      expect(service.providerStates()[0].lastSynced).toBeNull();
+      await service.runBackup();
+
+      expect(await docsB.readFile('x.enc')).toBe('from B');
+      expect(await (await backupB.getDirectoryHandle('docs')).readFile('x.enc')).toBe('from B');
+      expect(await docsA.readFile('x.enc')).toBe('from A');
+      expect(await (await backupA.getDirectoryHandle('docs')).readFile('x.enc')).toBe('from A');
+
+      expect(persistence.store.get('backup-manifest-id-a-fake')).toMatchObject({ vaultId: 'id-a' });
+      expect(persistence.store.get('backup-manifest-id-b-fake')).toMatchObject({ vaultId: 'id-b' });
+    });
+
+    describe('carrying over a manifest stored under the folder name', () => {
+      const LEGACY_KEY = 'sync-manifest-Papers-fake';
+
+      function storeLegacy(vaultId = 'Papers') {
+        persistence.store.set(LEGACY_KEY, {
+          version: 1,
+          vaultId,
+          backupType: 'fake',
+          files: {},
+          lastSyncedAt: '2026-01-01T00:00:00.000Z',
+        });
+      }
+
+      it('moves it to the vault id once', async () => {
+        storeLegacy();
+
+        await service.initialize(asHandle(papers()), 'id-a', [backup()]);
+
+        expect(persistence.store.has(LEGACY_KEY)).toBe(false);
+        expect(persistence.store.get('backup-manifest-id-a-fake')).toMatchObject({
+          vaultId: 'id-a',
+          lastSyncedAt: '2026-01-01T00:00:00.000Z',
+        });
+        expect(service.providerStates()[0].lastSynced).toBe('2026-01-01T00:00:00.000Z');
+      });
+
+      it('gives it to the first vault of that name; the second starts empty', async () => {
+        storeLegacy();
+
+        await service.initialize(asHandle(papers()), 'id-a', [backup()]);
+        service.stop();
+        await service.initialize(asHandle(papers()), 'id-b', [backup()]);
+
+        expect(service.providerStates()[0].lastSynced).toBeNull();
+        expect(persistence.store.has('backup-manifest-id-b-fake')).toBe(false);
+        expect(persistence.store.get('backup-manifest-id-a-fake')).toMatchObject({ vaultId: 'id-a' });
+      });
+
+      it('prefers a manifest already stored under the vault id', async () => {
+        storeLegacy();
+        persistence.store.set('backup-manifest-id-a-fake', {
+          version: 1,
+          vaultId: 'id-a',
+          backupType: 'fake',
+          files: {},
+          lastSyncedAt: '2026-02-02T00:00:00.000Z',
+        });
+
+        await service.initialize(asHandle(papers()), 'id-a', [backup()]);
+
+        expect(service.providerStates()[0].lastSynced).toBe('2026-02-02T00:00:00.000Z');
+        expect(persistence.store.has(LEGACY_KEY)).toBe(true);
+      });
+
+      it('leaves one alone that was not written for that folder name', async () => {
+        storeLegacy('someone-else');
+
+        await service.initialize(asHandle(papers()), 'id-a', [backup()]);
+
+        expect(service.providerStates()[0].lastSynced).toBeNull();
+        expect(persistence.store.has(LEGACY_KEY)).toBe(true);
+      });
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // One run at a time
+  // -------------------------------------------------------------------------
+
+  describe('concurrent runs', () => {
+    const asHandle = (d: InMemoryDirectoryHandle) => d as unknown as FileSystemDirectoryHandle;
+    const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+    const cloud = (): VaultBackup => ({ providerType: 'google', providerConfig: { name: 'backup-1' } });
+
+    /** Holds every engine run until `release()`, counting them. */
+    function gateEngine() {
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => (release = resolve));
+      const sync = vi.spyOn(BackupEngine.prototype, 'sync').mockImplementation(async () => {
+        await gate;
+        return {
+          pushed: [],
+          pulled: ['from-peer.enc'],
+          merged: [],
+          conflicts: [],
+          errors: [],
+          trashed: [],
+          rejected: [],
+          held: [],
+        };
+      });
+      return { sync, release };
+    }
+
+    beforeEach(() => {
+      storage.register(new FakeStorageProvider('google', backupDir));
+    });
+
+    afterEach(() => vi.restoreAllMocks());
+
+    it('two concurrent runBackup calls run the engine once and share its answer', async () => {
+      await service.initialize(asHandle(primary), VAULT_ID, [cloud()]);
+      const { sync, release } = gateEngine();
+
+      const first = service.runBackup();
+      await flush();
+      const second = service.runBackup();
+      await flush();
+      release();
+
+      expect(await Promise.all([first, second])).toEqual([true, true]);
+      expect(sync).toHaveBeenCalledTimes(1);
+    });
+
+    it('offline then online during a run does not let a second run start', async () => {
+      await service.initialize(asHandle(primary), VAULT_ID, [cloud()]);
+      const { sync, release } = gateEngine();
+
+      const first = service.runBackup();
+      await flush();
+      expect(service.providerStates()[0].status).toBe('running');
+
+      // The handlers rewrite the displayed status mid-run: running → offline → idle.
+      setOnline(false);
+      window.dispatchEvent(new Event('offline'));
+      setOnline(true);
+      window.dispatchEvent(new Event('online'));
+      expect(service.providerStates()[0].status).toBe('idle');
+
+      const second = service.runBackup();
+      await flush();
+      expect(sync).toHaveBeenCalledTimes(1);
+
+      release();
+      await Promise.all([first, second]);
+      expect(sync).toHaveBeenCalledTimes(1);
+
+      // Once it is over, the next run is a run of its own.
+      await service.runBackup();
+      expect(sync).toHaveBeenCalledTimes(2);
+    });
+
+    it('a run after logout is not held up by one still finishing for the closed vault', async () => {
+      await service.initialize(asHandle(primary), VAULT_ID, [cloud()]);
+      const { sync, release } = gateEngine();
+      const stale = service.runBackup();
+      await flush();
+
+      service.stop();
+      await service.initialize(asHandle(primary), 'another-vault', [cloud()]);
+      const fresh = service.runBackup();
+      await flush();
+      expect(sync).toHaveBeenCalledTimes(2);
+
+      release();
+      await Promise.all([stale, fresh]);
+      // The closed vault's run saved under its own id, not the new vault's.
+      expect(persistence.store.get(`backup-manifest-${VAULT_ID}-google`)).toMatchObject({
+        vaultId: VAULT_ID,
+      });
+      expect(persistence.store.get('backup-manifest-another-vault-google')).toMatchObject({
+        vaultId: 'another-vault',
+      });
+    });
+  });
+
+  describe('sync reports', () => {
+    const asHandle = (d: InMemoryDirectoryHandle) => d as unknown as FileSystemDirectoryHandle;
+    const allow = { verify: async () => {} };
+
+    /** A vault of 12 documents, backed up once, then emptied in the backup. */
+    async function massDeletion(): Promise<void> {
+      primary.addFile('vault.json', '{}');
+      const docs = await primary.getDirectoryHandle('docs', { create: true });
+      for (let i = 0; i < 12; i++) docs.addFile(`d${i}.enc`, `doc ${i}`);
+      await service.initialize(asHandle(primary), VAULT_ID, [backup()], { verifier: allow });
+      await service.runBackup();
+      await backupDir.removeEntry('docs');
+    }
+
+    it('holds a mass deletion and says so, without marking the backup fresh', async () => {
+      await massDeletion();
+      const lastSynced = service.providerStates()[0].lastSynced;
+
+      await service.runBackup();
+
+      expect(service.syncReports()['fake']).toEqual({ trashed: 0, rejected: [], held: 12 });
+      expect(service.needsAttention()).toBe(true);
+      expect(service.providerStates()[0]).toMatchObject({ status: 'idle', lastSynced });
+      expect((await primary.getDirectoryHandle('docs')).hasFile('d0.enc')).toBe(true);
+    });
+
+    it('"keep" restores the backup and clears the report', async () => {
+      await massDeletion();
+      await service.runBackup();
+
+      await service.resolveHeldDeletions('fake', 'keep');
+
+      expect(service.syncReports()['fake']).toBeUndefined();
+      expect(service.needsAttention()).toBe(false);
+      expect((await backupDir.getDirectoryHandle('docs')).hasFile('d11.enc')).toBe(true);
+    });
+
+    it('"apply" moves the files into the trash and reports how many', async () => {
+      await massDeletion();
+      await service.runBackup();
+
+      const changed = await service.resolveHeldDeletions('fake', 'apply');
+
+      expect(changed).toBe(true);
+      expect(service.syncReports()['fake']).toEqual({ trashed: 12, rejected: [], held: 0 });
+      expect(service.needsAttention()).toBe(false);
+      expect((await primary.getDirectoryHandle('docs')).hasFile('d0.enc')).toBe(false);
+    });
+
+    it('reports backup copies that fail verification', async () => {
+      primary.addFile('vault.json', '{}');
+      await service.initialize(asHandle(primary), VAULT_ID, [backup()], {
+        verifier: { verify: async () => Promise.reject(new Error('tampered')) },
+      });
+      backupDir.addFile('planted.enc', 'x');
+
+      await service.runBackup();
+
+      expect(service.syncReports()['fake']?.rejected).toEqual(['planted.enc']);
+      expect(service.needsAttention()).toBe(true);
+      expect(primary.hasFile('planted.enc')).toBe(false);
+    });
+  });
+});

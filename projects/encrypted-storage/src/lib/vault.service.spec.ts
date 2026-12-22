@@ -1,0 +1,1270 @@
+import { TestBed } from '@angular/core/testing';
+import { vi } from 'vitest';
+import {
+  PersistenceService,
+  QuickUnlockService,
+  VaultCorruptError,
+  VaultVersionError,
+} from '@birch-ave/encrypted-storage/local-file-vault';
+import { BackupService } from './backup/backup.service';
+import { GoogleStorageProvider } from './storage/providers/google/google-storage.provider';
+import { InMemoryDirectoryHandle } from './backup/__test__/in-memory-fs';
+import { StorageService } from './storage/storage.service';
+import { StoredTokenUnusableError } from './storage/storage-provider';
+import { NoRecipientSlotError, VaultService } from './vault.service';
+import { generateOwnerKey, importSigner, publicOf } from './crypto/owner-signature';
+import { VAULT_KDF_PARAMS } from './crypto/passphrase-kdf';
+import { VaultCipherError } from './crypto/vault-cipher';
+import { signSlot } from './sharing/key-slots';
+import { signMeta } from './sharing/vault-trust';
+import {
+  LivePassphraseKeySlot,
+  LiveRecipientKeySlot,
+  VaultAccessEndedError,
+  VaultFormatUnsupportedError,
+  VaultInfo,
+  VaultKeySlot,
+  VaultTamperedError,
+  VAULT_FORMAT_VERSION,
+} from './vault.types';
+
+/**
+ * Focused tests for the vault lifecycle: create, unlock, and the key-slot
+ * operations whose result lands in `vault.json`. Everything around the vault
+ * folder — registry, backups, quick unlock — is a minimal fake; the folder
+ * itself is the in-memory handle the backup specs use.
+ */
+
+class FakePersistence {
+  #store = new Map<string, unknown>();
+  async get<T>(key: string): Promise<T | undefined> {
+    return this.#store.get(key) as T | undefined;
+  }
+  async set<T>(key: string, value: T): Promise<void> {
+    this.#store.set(key, value);
+  }
+  async delete(key: string): Promise<void> {
+    this.#store.delete(key);
+  }
+  /** The real PersistenceService's name for it. */
+  async del(key: string): Promise<void> {
+    this.#store.delete(key);
+  }
+}
+
+const provider = {
+  type: 'local',
+  serialize: (h: { name: string }) => ({ name: h.name }),
+  isSameVault: (a: Record<string, unknown>, b: Record<string, unknown>) => a['name'] === b['name'],
+};
+
+/** A provider that signs in — the only thing about it these tests look at. */
+const cloud = {
+  type: 'google',
+  serialize: () => ({}),
+  isSameVault: () => false,
+  signOut: vi.fn(),
+  deleteStoredToken: vi.fn(async (_tokenKey: string) => {}),
+};
+
+const storage = {
+  getPrimaryProvider: () => provider,
+  get: (type?: string) => (type === 'google' ? cloud : provider),
+  list: () => [provider, cloud],
+};
+
+const backup = {
+  stop: vi.fn(),
+  initialize: vi.fn(async () => {}),
+  removeEngine: vi.fn(async () => {}),
+  seedManifest: vi.fn(async () => {}),
+  setProviderStatus: vi.fn(),
+  scheduleFreshnessCheck: vi.fn(),
+};
+
+const quickUnlock = {
+  disablePin: vi.fn(async () => {}),
+  hasPin: vi.fn(async () => false),
+  isAvailable: vi.fn(() => true),
+};
+
+const PASSPHRASE = 'correct horse battery staple';
+/** The passphrase a recipient picked for the key of their join request. */
+const RECIPIENT_PASSPHRASE = 'recipient passphrase';
+
+async function vaultJson(dir: InMemoryDirectoryHandle): Promise<VaultInfo> {
+  const fh = await dir.getFileHandle('vault.json');
+  return JSON.parse(await (await fh.getFile()).text()) as VaultInfo;
+}
+
+async function fileText(dir: InMemoryDirectoryHandle, name: string): Promise<string> {
+  return (await (await dir.getFileHandle(name)).getFile()).text();
+}
+
+async function names(dir: InMemoryDirectoryHandle): Promise<string[]> {
+  const out: string[] = [];
+  for await (const [name] of dir) out.push(name);
+  return out.sort();
+}
+
+function slot(info: VaultInfo, id: string): VaultKeySlot {
+  const found = info.keys.find((s) => s.id === id);
+  if (!found) throw new Error(`no slot ${id}`);
+  return found;
+}
+
+describe('VaultService', () => {
+  let service: VaultService;
+  let dir: InMemoryDirectoryHandle;
+
+  beforeEach(() => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    TestBed.configureTestingModule({
+      providers: [
+        VaultService,
+        { provide: PersistenceService, useValue: new FakePersistence() },
+        { provide: StorageService, useValue: storage },
+        { provide: BackupService, useValue: backup },
+        { provide: QuickUnlockService, useValue: quickUnlock },
+        // Argon2id at its production cost would make every unlock here take a second.
+        { provide: VAULT_KDF_PARAMS, useValue: { memoryKiB: 1024, passes: 1, parallelism: 1 } },
+      ],
+    });
+    service = TestBed.inject(VaultService);
+    dir = new InMemoryDirectoryHandle('vault');
+  });
+
+  afterEach(() => vi.restoreAllMocks());
+
+  const asHandle = (d: InMemoryDirectoryHandle) => d as unknown as FileSystemDirectoryHandle;
+
+  async function select(d = dir): Promise<void> {
+    await service.openVault(asHandle(d));
+  }
+
+  /** A fresh vault, created and then locked again. */
+  async function createLockedVault(): Promise<void> {
+    await select();
+    await service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE });
+    service.logout();
+    await select();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Unlock
+  // ---------------------------------------------------------------------------
+
+  describe('unlock', () => {
+    it('round-trips: a created vault opens again with its passphrase', async () => {
+      await createLockedVault();
+      expect(service.isReady()).toBe(false);
+
+      await service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE });
+      expect(service.isReady()).toBe(true);
+      expect(service.masterKey()).not.toBeNull();
+    });
+
+    it('a wrong passphrase leaves the vault locked with no key in memory', async () => {
+      await createLockedVault();
+
+      // The exact message the app keys its "wrong passphrase" handling on.
+      await expect(
+        service.initializeVault({ type: 'passphrase', passphrase: 'wrong' }),
+      ).rejects.toThrow('Wrong passphrase or vault metadata has been tampered with');
+
+      expect(service.isReady()).toBe(false);
+      expect(service.masterKey()).toBeNull();
+      expect(service.vaultInfo).toBeNull();
+      expect(service.canEnableQuickUnlock()).toBe(false);
+      expect(service.activeSlotId()).toBeNull();
+      expect(service.role()).toBe('owner');
+      // The folder stays selected, so the user can simply try again.
+      expect(service.vault()?.dir.handle).toBe(asHandle(dir));
+      await service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE });
+      expect(service.isReady()).toBe(true);
+    });
+
+    it('rolls back and runs the cleanup hooks when an init hook fails', async () => {
+      await createLockedVault();
+      const cleanup = vi.fn(async () => {});
+      service.registerInit(async () => {
+        throw new Error('init failed');
+      });
+      service.registerCleanup(cleanup);
+
+      await expect(
+        service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE }),
+      ).rejects.toThrow('init failed');
+
+      expect(service.isReady()).toBe(false);
+      expect(service.masterKey()).toBeNull();
+      expect(cleanup).toHaveBeenCalled();
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // vault.json integrity: never create over an existing vault
+  // ---------------------------------------------------------------------------
+
+  // ---------------------------------------------------------------------------
+  // Cloud logins end with the vault
+  // ---------------------------------------------------------------------------
+
+  describe('cloud sessions', () => {
+    beforeEach(() => {
+      cloud.signOut.mockClear();
+      cloud.deleteStoredToken.mockClear();
+    });
+
+    it('locking the vault signs every cloud provider out', async () => {
+      await createLockedVault();
+      await service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE });
+      cloud.signOut.mockClear();
+
+      service.logout();
+
+      expect(cloud.signOut).toHaveBeenCalledTimes(1);
+    });
+
+    it('a failed unlock signs them out too', async () => {
+      await createLockedVault();
+      cloud.signOut.mockClear();
+
+      await expect(
+        service.initializeVault({ type: 'passphrase', passphrase: 'wrong' }),
+      ).rejects.toThrow();
+
+      expect(cloud.signOut).toHaveBeenCalled();
+    });
+
+    it("removing a backup forgets that destination's stored token and the session", async () => {
+      await createLockedVault();
+      await service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE });
+      const kv = TestBed.inject(PersistenceService);
+      const vaults = (await kv.get<{ backups?: unknown[] }[]>('vault'))!;
+      vaults[0].backups = [
+        { providerType: 'google', providerConfig: { folderId: 'drive-folder' } },
+        { providerType: 'local', providerConfig: { name: 'mirror' } },
+      ];
+      await kv.set('vault', vaults);
+
+      await service.removeBackup('google');
+
+      expect(cloud.deleteStoredToken).toHaveBeenCalledExactlyOnceWith('drive-folder');
+      expect(cloud.signOut).toHaveBeenCalled();
+      expect(backup.removeEngine).toHaveBeenCalledWith('google');
+      expect(await service.getBackups()).toEqual([
+        { providerType: 'local', providerConfig: { name: 'mirror' } },
+      ]);
+    });
+
+    describe('a vault restored from a cloud backup', () => {
+      /**
+       * A Google provider as far as `instanceof` goes, with the token store
+       * reduced to a map of token key to refresh token. Like the real one, it
+       * holds one session token, which `signOut` ends and `storeRefreshToken`
+       * stores unless given another.
+       */
+      function drive() {
+        const stored = new Map<string, string>();
+        let session = '';
+        const fake = Object.assign(Object.create(GoogleStorageProvider.prototype), {
+          type: 'google',
+          stored,
+          /** What `activateStoredToken` throws for a token it found, when set. */
+          activationError: null as Error | null,
+          serialize: () => ({ folderId: 'drive-folder' }),
+          isSameVault: () => false,
+          signIn: (token: string) => (session = token),
+          signOut: vi.fn(() => (session = '')),
+          storeRefreshToken: vi.fn(
+            async (_key: CryptoKey, tokenKey: string, refreshToken: string = session) => {
+              stored.set(tokenKey, refreshToken);
+            },
+          ),
+          activateStoredToken: vi.fn(async (_key: CryptoKey, tokenKey: string) => {
+            if (!stored.get(tokenKey)) throw new StoredTokenUnusableError('No stored refresh token');
+            if (fake.activationError) throw fake.activationError;
+          }),
+        });
+        Object.defineProperty(fake, 'sessionRefreshToken', { get: () => session });
+        return fake as GoogleStorageProvider & {
+          stored: Map<string, string>;
+          activationError: Error | null;
+          signIn: (token: string) => void;
+          storeRefreshToken: ReturnType<typeof vi.fn>;
+          activateStoredToken: ReturnType<typeof vi.fn>;
+        };
+      }
+
+      /** Restores `dir` from Drive into `local`, signed in as a restore would be. */
+      async function restore(): Promise<void> {
+        google.signIn('restore-token');
+        await service.restoreFromHandle('google', asHandle(dir));
+        await select(local);
+      }
+
+      const unlock = () => service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE });
+
+      let google: ReturnType<typeof drive>;
+      let local: InMemoryDirectoryHandle;
+
+      beforeEach(async () => {
+        backup.initialize.mockClear();
+        google = drive();
+        local = new InMemoryDirectoryHandle('vault-local');
+        vi.spyOn(storage, 'get').mockImplementation(
+          ((type?: string) => (type === 'google' ? google : provider)) as never,
+        );
+        vi.spyOn(storage, 'list').mockReturnValue([provider, google] as never);
+        vi.spyOn(storage, 'getPrimaryProvider').mockReturnValue({
+          ...provider,
+          connect: async () => local,
+        } as never);
+        // The cloud copy: a vault made in `dir`, standing in for the Drive folder.
+        await createLockedVault();
+        service.logout();
+      });
+
+      it('the first unlock stores the sign-in the restore used, and backs up with it', async () => {
+        await restore();
+        await unlock();
+
+        expect(google.storeRefreshToken).toHaveBeenCalledExactlyOnceWith(
+          expect.anything(),
+          'drive-folder',
+          'restore-token',
+        );
+        expect(google.stored.get('drive-folder')).toBe('restore-token');
+        expect(backup.initialize).toHaveBeenLastCalledWith(
+          asHandle(local),
+          expect.any(String),
+          [{ providerType: 'google', providerConfig: { folderId: 'drive-folder' } }],
+          expect.anything(),
+          [],
+        );
+      });
+
+      it('a wrong passphrase first does not lose the sign-in the restore used', async () => {
+        // The failed unlock ends the provider's session; the restore's token must outlive it.
+        await restore();
+        await expect(
+          service.initializeVault({ type: 'passphrase', passphrase: 'wrong' }),
+        ).rejects.toThrow();
+        expect(google.sessionRefreshToken).toBe('');
+
+        await unlock();
+
+        expect(google.stored.get('drive-folder')).toBe('restore-token');
+        expect(backup.initialize).toHaveBeenLastCalledWith(
+          asHandle(local),
+          expect.any(String),
+          [{ providerType: 'google', providerConfig: { folderId: 'drive-folder' } }],
+          expect.anything(),
+          [],
+        );
+      });
+
+      it('a stored token that fails to activate is kept, not replaced by the restore\'s', async () => {
+        google.stored.set('drive-folder', 'earlier-token');
+        google.activationError = new Error('offline');
+        await restore();
+
+        await unlock();
+
+        expect(google.storeRefreshToken).not.toHaveBeenCalled();
+        expect(google.stored.get('drive-folder')).toBe('earlier-token');
+        expect(backup.initialize).toHaveBeenLastCalledWith(
+          asHandle(local),
+          expect.any(String),
+          [],
+          expect.anything(),
+          ['google'],
+        );
+      });
+
+      it('a logout between restore and unlock drops the restore\'s token', async () => {
+        await restore();
+        service.logout();
+
+        await select(local);
+        await unlock();
+
+        expect(google.storeRefreshToken).not.toHaveBeenCalled();
+        expect(google.stored.has('drive-folder')).toBe(false);
+      });
+
+      it('a destination no restore signed in to still asks for a sign-in', async () => {
+        await select();
+        await service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE });
+        const kv = TestBed.inject(PersistenceService);
+        const vaults = (await kv.get<{ backups?: unknown[] }[]>('vault'))!;
+        vaults[0].backups = [{ providerType: 'google', providerConfig: { folderId: 'drive-folder' } }];
+        await kv.set('vault', vaults);
+        service.logout();
+        backup.initialize.mockClear();
+
+        await select();
+        await service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE });
+
+        expect(google.storeRefreshToken).not.toHaveBeenCalled();
+        expect(backup.initialize).toHaveBeenLastCalledWith(
+          asHandle(dir),
+          expect.any(String),
+          [],
+          expect.anything(),
+          ['google'],
+        );
+      });
+    });
+  });
+
+  describe('vault.json integrity', () => {
+    it('refuses a truncated vault.json instead of creating a new vault over it', async () => {
+      await createLockedVault();
+      const original = await fileText(dir, 'vault.json');
+      const truncated = original.slice(0, 40);
+      dir.addFile('vault.json', truncated);
+      (await dir.getDirectoryHandle('docs')).addFile('doc-1.enc', 'ciphertext');
+
+      await expect(
+        service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE }),
+      ).rejects.toBeInstanceOf(VaultCorruptError);
+
+      // Nothing was rewritten, nothing was rolled back.
+      expect(await fileText(dir, 'vault.json')).toBe(truncated);
+      expect(await names(await dir.getDirectoryHandle('docs'))).toEqual(['doc-1.enc']);
+      expect(service.isReady()).toBe(false);
+    });
+
+    it('recovers vault.json from a complete temp file left by an interrupted rename', async () => {
+      await createLockedVault();
+      const original = await fileText(dir, 'vault.json');
+      await dir.removeEntry('vault.json');
+      dir.addFile('vault.json.tmp-1700000000000-0', original.slice(0, 30)); // cut short: ignored
+      dir.addFile('vault.json.tmp-1700000000001-1', original);
+
+      await service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE });
+
+      expect(service.isReady()).toBe(true);
+      expect(JSON.parse(await fileText(dir, 'vault.json'))).toEqual(JSON.parse(original));
+      expect(JSON.parse(original).version).toBe(4);
+    });
+
+    it('refuses a vault.json without the fields every vault has', async () => {
+      await select();
+      dir.addFile('vault.json', '{}');
+
+      await expect(
+        service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE }),
+      ).rejects.toBeInstanceOf(VaultCorruptError);
+      expect(await fileText(dir, 'vault.json')).toBe('{}');
+    });
+
+    it('reports a damaged vault.json as "no valid vault" to the UI', async () => {
+      dir.addFile('vault.json', '{"version":4,"kd');
+      expect(await service.hasVaultJson(asHandle(dir))).toBe(false);
+      expect(await service.readVaultInfo(asHandle(dir))).toBeNull();
+    });
+
+    it('refuses to create where a manifest.enc already exists', async () => {
+      await select();
+      dir.addFile('manifest.enc', 'ciphertext');
+
+      await expect(
+        service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE }),
+      ).rejects.toThrow(/manifest\.enc/);
+      expect(await names(dir)).toEqual(['manifest.enc']);
+    });
+
+    it('refuses to create where docs/ already holds documents', async () => {
+      await select();
+      const docs = await dir.getDirectoryHandle('docs', { create: true });
+      docs.addFile('doc-1.enc', 'ciphertext');
+
+      await expect(
+        service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE }),
+      ).rejects.toThrow(/documents/);
+      expect(await names(dir)).toEqual(['docs']);
+      expect(await names(docs)).toEqual(['doc-1.enc']);
+    });
+
+    it('creates in a folder whose docs/ is empty', async () => {
+      await select();
+      await dir.getDirectoryHandle('docs', { create: true });
+
+      await service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE });
+      expect(service.isReady()).toBe(true);
+    });
+
+    it('a failed creation removes only what it added', async () => {
+      await select();
+      await dir.getDirectoryHandle('docs', { create: true });
+      dir.addFile('readme.txt', 'mine');
+      service.registerSetup(async () => {
+        dir.addFile('manifest.enc', 'written by a setup hook');
+        throw new Error('setup failed');
+      });
+
+      await expect(
+        service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE }),
+      ).rejects.toThrow('setup failed');
+
+      // vault.json and the hook's manifest are gone; the user's docs/ and file stay.
+      expect(await names(dir)).toEqual(['docs', 'readme.txt']);
+      expect(service.isReady()).toBe(false);
+      expect(service.masterKey()).toBeNull();
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // vault.json format
+  // ---------------------------------------------------------------------------
+
+  describe('vault.json format', () => {
+    it('creates format 4: an id, a key id, a signed owner key, and only signed slots', async () => {
+      await select();
+      await service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE });
+
+      const stored = (await vaultJson(dir)) as unknown as Record<string, unknown>;
+      expect(stored['version']).toBe(4);
+      expect(stored['id']).toEqual(expect.any(String));
+      expect(stored['keyId']).toMatch(/^k-[0-9a-f]{32}$/);
+      expect(stored['ownerKey']).toMatchObject({ kty: 'EC', crv: 'P-256' });
+      expect(stored['ownerKey']).not.toHaveProperty('d');
+      expect(stored['metaSig']).toEqual(expect.any(String));
+      const keys = stored['keys'] as LivePassphraseKeySlot[];
+      expect(keys.map((s) => s.kind)).toEqual(['passphrase']);
+      expect(keys[0]).toMatchObject({ kdf: 'ARGON2ID', sig: expect.any(String) });
+      // The signing key is in the slot only wrapped, never in the clear.
+      expect(JSON.stringify(stored)).not.toMatch(/"d":/);
+    });
+
+    for (const [label, legacy] of [
+      ['format 1', { version: 1, name: 'old', kdf: 'PBKDF2-SHA256', iterations: 1000, saltB64: 'c2FsdA==', verifyB64: 'x' }],
+      ['format 2', { version: 2, name: 'old', keys: [], kdf: 'PBKDF2-SHA256', iterations: 1000, saltB64: 'c2FsdA==' }],
+      ['format 3', { version: 3, id: 'v', keyId: 'k-1', name: 'old', keys: [] }],
+    ] as const) {
+      it(`refuses ${label} as unsupported and writes nothing`, async () => {
+        await select();
+        const text = JSON.stringify(legacy);
+        dir.addFile('vault.json', text);
+        (await dir.getDirectoryHandle('docs', { create: true })).addFile('doc-1.enc', 'ciphertext');
+
+        await expect(
+          service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE }),
+        ).rejects.toBeInstanceOf(VaultFormatUnsupportedError);
+
+        expect(await fileText(dir, 'vault.json')).toBe(text);
+        expect(await names(dir)).toEqual(['docs', 'vault.json']);
+        expect(service.isReady()).toBe(false);
+        expect(service.masterKey()).toBeNull();
+        expect(await service.hasVaultJson(asHandle(dir))).toBe(false);
+      });
+    }
+
+    it('refuses to unlock a vault made by a newer LOX, but still lists it', async () => {
+      await createLockedVault();
+      const current = await vaultJson(dir);
+      const text = JSON.stringify({ ...current, version: 5 });
+      dir.addFile('vault.json', text);
+
+      await expect(
+        service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE }),
+      ).rejects.toBeInstanceOf(VaultVersionError);
+
+      expect(await fileText(dir, 'vault.json')).toBe(text);
+      expect(service.isReady()).toBe(false);
+      // Listing still recognises it, so the UI can ask for an update.
+      expect(await service.hasVaultJson(asHandle(dir))).toBe(true);
+      expect((await service.readVaultInfo(asHandle(dir)))?.version).toBe(5);
+    });
+
+    it('refuses a format-4 file without its owner key as corrupt', async () => {
+      await createLockedVault();
+      const { ownerKey, ...rest } = await vaultJson(dir);
+      dir.addFile('vault.json', JSON.stringify(rest));
+
+      await expect(
+        service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE }),
+      ).rejects.toBeInstanceOf(VaultCorruptError);
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // The owner key decides what counts
+  // ---------------------------------------------------------------------------
+
+  describe('owner key', () => {
+    /**
+     * A recipient key made on this device, an invite for it issued by the
+     * owner, then the vault locked again — and the owner-key pin forgotten, so
+     * the next unlock is a first join.
+     */
+    async function inviteThenLock(role: 'reader' | 'writer' = 'writer') {
+      await createLockedVault();
+      const join = await service.createJoinKey(RECIPIENT_PASSPHRASE);
+      await service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE });
+      const { slotId } = await service.createInvite({ key: join.publicKey }, { role });
+      const fingerprint = (await service.ownerKeyFingerprint())!;
+      const id = (await vaultJson(dir)).id;
+      service.logout();
+      await (TestBed.inject(PersistenceService) as unknown as FakePersistence).delete(`owner-key:${id}`);
+      await select();
+      return { slotId, fingerprint };
+    }
+
+    /** What a cloud-side writer with a key of their own can do to vault.json. */
+    async function replaceOwnerKey(info: VaultInfo): Promise<VaultInfo> {
+      const evil = await generateOwnerKey();
+      const signer = await importSigner(evil);
+      const ownerKey = publicOf(evil);
+      const keys = await Promise.all(info.keys.map(({ sig: _sig, ...s }) => signSlot(signer, info, s)));
+      const base = { ...info, ownerKey, keys };
+      return { ...base, metaSig: await signMeta(signer, base) };
+    }
+
+    it("the owner's device repairs a vault.json whose owner key was replaced", async () => {
+      await createLockedVault();
+      const genuine = await vaultJson(dir);
+      dir.addFile('vault.json', JSON.stringify(await replaceOwnerKey(genuine)));
+
+      await service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE });
+
+      expect(service.isReady()).toBe(true);
+      expect((await vaultJson(dir)).ownerKey).toEqual(genuine.ownerKey);
+    });
+
+    /** Unlocks, locks and unlocks again: what the first unlock wrote back must still open. */
+    async function unlockTwice(): Promise<void> {
+      await service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE });
+      service.logout();
+      await select();
+      await service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE });
+      expect(service.isReady()).toBe(true);
+    }
+
+    it('an owner slot with a broken signature is signed again, not dropped', async () => {
+      await createLockedVault();
+      const info = await vaultJson(dir);
+      const other = await signMeta(await importSigner(await generateOwnerKey()), info);
+      dir.addFile('vault.json', JSON.stringify({ ...info, keys: info.keys.map((s) => ({ ...s, sig: other })) }));
+
+      await unlockTwice();
+
+      expect((await vaultJson(dir)).keys.map((s) => s.id)).toEqual(info.keys.map((s) => s.id));
+    });
+
+    it('the vault still opens after a repair of vault.json signed by someone else', async () => {
+      await createLockedVault();
+      dir.addFile('vault.json', JSON.stringify(await replaceOwnerKey(await vaultJson(dir))));
+
+      await unlockTwice();
+    });
+
+    it('never writes back a vault id that nothing proves', async () => {
+      await createLockedVault();
+      const genuine = await vaultJson(dir);
+      const forged = JSON.stringify({ ...genuine, id: 'another-id' });
+      dir.addFile('vault.json', forged);
+
+      await expect(
+        service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE }),
+      ).rejects.toBeInstanceOf(VaultTamperedError);
+
+      expect(await fileText(dir, 'vault.json')).toBe(forged);
+    });
+
+    it('repairs on a device without a pin when a file of the vault proves the id', async () => {
+      await createLockedVault();
+      await service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE });
+      await service.writeEncrypted('manifest.enc', { items: [] });
+      service.logout();
+      await select();
+      const genuine = await vaultJson(dir);
+      await TestBed.inject(PersistenceService).del(`owner-key:${genuine.id}`);
+      dir.addFile('vault.json', JSON.stringify(await replaceOwnerKey(genuine)));
+
+      await unlockTwice();
+
+      expect((await vaultJson(dir)).ownerKey).toEqual(genuine.ownerKey);
+    });
+
+    it('a replaced passphrase does not come back through an unsigned copy of its slot', async () => {
+      await createLockedVault();
+      const [old] = (await vaultJson(dir)).keys;
+      await service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE });
+      await service.changePassphrase(PASSPHRASE, 'a new passphrase');
+      service.logout();
+      await select();
+      const info = await vaultJson(dir);
+      // The old live slot under its own id, next to its tombstone.
+      dir.addFile('vault.json', JSON.stringify({ ...info, keys: [...info.keys, { ...old, sig: 'x' }] }));
+
+      await expect(
+        service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE }),
+      ).rejects.toThrow('Wrong passphrase');
+    });
+
+    it('a copy of the owner slot under another id is dropped, not signed', async () => {
+      await createLockedVault();
+      const info = await vaultJson(dir);
+      const copy = { ...info.keys[0], id: 'copy', createdAt: '2999-01-01T00:00:00.000Z' };
+      dir.addFile('vault.json', JSON.stringify({ ...info, keys: [...info.keys, copy] }));
+
+      await unlockTwice();
+
+      expect((await vaultJson(dir)).keys.map((s) => s.id)).toEqual([info.keys[0].id]);
+      expect(service.activeSlotId()).toBe(info.keys[0].id);
+    });
+
+    describe('restoring a backup of a vault already on the device', () => {
+      /** Offers `backupInfo` as the backup, with the local vault listed as `dir`. */
+      async function restoreOver(backupInfo: VaultInfo): Promise<void> {
+        vi.spyOn(service, 'listVaults').mockResolvedValue([
+          { id: 'vault', name: 'vault', type: 'dox', handle: asHandle(dir) },
+        ] as never);
+        const cloudDir = new InMemoryDirectoryHandle('cloud');
+        cloudDir.addFile('vault.json', JSON.stringify(backupInfo));
+        const result = await service.restoreFromHandle('google', asHandle(cloudDir));
+        expect(result.kind).toBe('duplicate');
+      }
+
+      it('a forged tombstone in the backup does not lock the owner out', async () => {
+        await createLockedVault();
+        const info = await vaultJson(dir);
+        const { id, createdAt } = info.keys[0];
+        const forged = { id, kind: 'passphrase', role: 'owner', createdAt, revokedAt: createdAt, sig: 'x' };
+
+        await restoreOver({ ...info, keys: [forged as VaultKeySlot] });
+
+        await unlockTwice();
+      });
+
+      it('an unsigned "later generation" does not replace the local copy', async () => {
+        await createLockedVault();
+        const info = await vaultJson(dir);
+        const retired = { id: info.keyId, wrappedDek: {} as never, retiredAt: '2026-01-01' };
+
+        await restoreOver({ ...info, keyId: 'k-forged', retiredKeys: [retired], keys: [] });
+
+        expect(await vaultJson(dir)).toEqual(info);
+        await unlockTwice();
+      });
+
+      it('still takes a slot the owner signed', async () => {
+        await createLockedVault();
+        const before = await vaultJson(dir);
+        const join = await service.createJoinKey(RECIPIENT_PASSPHRASE);
+        await service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE });
+        const { slotId } = await service.createInvite({ key: join.publicKey }, { role: 'reader' });
+        const after = await vaultJson(dir);
+        service.logout();
+        dir.addFile('vault.json', JSON.stringify(before));
+
+        await restoreOver(after);
+
+        expect((await vaultJson(dir)).keys.map((s) => s.id)).toContain(slotId);
+      });
+    });
+
+    it('a recipient refuses a vault.json whose owner key differs from the invite', async () => {
+      const { slotId, fingerprint } = await inviteThenLock();
+      dir.addFile('vault.json', JSON.stringify(await replaceOwnerKey(await vaultJson(dir))));
+
+      await expect(
+        service.initializeVault({
+          type: 'recipient',
+          passphrase: RECIPIENT_PASSPHRASE,
+          slotId,
+          ownerKeyFingerprint: fingerprint,
+        }),
+      ).rejects.toBeInstanceOf(VaultTamperedError);
+      expect(service.isReady()).toBe(false);
+    });
+
+    it('a first join needs the fingerprint from the invite', async () => {
+      const { slotId } = await inviteThenLock();
+      await expect(
+        service.initializeVault({ type: 'recipient', passphrase: RECIPIENT_PASSPHRASE, slotId }),
+      ).rejects.toBeInstanceOf(VaultTamperedError);
+    });
+
+    it('a recipient pins the owner key and refuses a replaced one later', async () => {
+      const { slotId, fingerprint } = await inviteThenLock();
+      await service.initializeVault({
+        type: 'recipient',
+        passphrase: RECIPIENT_PASSPHRASE,
+        slotId,
+        ownerKeyFingerprint: fingerprint,
+      });
+      service.logout();
+      await select();
+      dir.addFile('vault.json', JSON.stringify(await replaceOwnerKey(await vaultJson(dir))));
+
+      await expect(
+        service.initializeVault({ type: 'recipient', passphrase: RECIPIENT_PASSPHRASE }),
+      ).rejects.toBeInstanceOf(VaultTamperedError);
+    });
+
+    it('ignores a slot a recipient changed for itself', async () => {
+      const { slotId, fingerprint } = await inviteThenLock('reader');
+      const info = await vaultJson(dir);
+      // A reader cannot re-sign: promoting itself leaves the old signature.
+      dir.addFile(
+        'vault.json',
+        JSON.stringify({ ...info, keys: info.keys.map((s) => (s.id === slotId ? { ...s, role: 'writer' } : s)) }),
+      );
+
+      await expect(
+        service.initializeVault({
+          type: 'recipient',
+          passphrase: RECIPIENT_PASSPHRASE,
+          slotId,
+          ownerKeyFingerprint: fingerprint,
+        }),
+      ).rejects.toBeInstanceOf(NoRecipientSlotError);
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Sharing with key pairs, and the re-key on revoke
+  // ---------------------------------------------------------------------------
+
+  describe('sharing', () => {
+    const text = (s: string) => new TextEncoder().encode(s);
+    const read = async (sealed: ArrayBuffer, id: string) =>
+      new TextDecoder().decode(await service.decryptBinary(sealed, 'doc', id));
+
+    /** The owner unlocked, with an invite issued to a join key made on this device. */
+    async function ownerWithRecipient(role: 'reader' | 'writer' = 'writer') {
+      await createLockedVault();
+      const join = await service.createJoinKey(RECIPIENT_PASSPHRASE);
+      await service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE });
+      const { slotId } = await service.createInvite({ key: join.publicKey, label: 'Ann' }, { role });
+      return { join, slotId };
+    }
+
+    async function relock(): Promise<void> {
+      service.logout();
+      await select();
+    }
+
+    it('the recipient opens the vault with the passphrase of their join key', async () => {
+      const { slotId } = await ownerWithRecipient('reader');
+      const sealed = await service.encryptBinary(text('hello'), 'doc', 'd1');
+      await relock();
+
+      await service.initializeVault({ type: 'recipient', passphrase: RECIPIENT_PASSPHRASE, slotId });
+
+      expect(service.role()).toBe('reader');
+      expect(service.activeSlotId()).toBe(slotId);
+      expect(await read(sealed, 'd1')).toBe('hello');
+    });
+
+    it('locking forgets the join key made in this session', async () => {
+      await createLockedVault();
+      await service.createJoinKey(RECIPIENT_PASSPHRASE);
+      expect(service.hasFreshJoinKey()).toBe(true);
+      await service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE });
+
+      service.logout();
+
+      expect(service.hasFreshJoinKey()).toBe(false);
+    });
+
+    it('the invite slot carries the public key and label, and no secret', async () => {
+      const { join, slotId } = await ownerWithRecipient();
+      const stored = slot(await vaultJson(dir), slotId) as LiveRecipientKeySlot;
+      expect(stored.recipientKey).toEqual(join.publicKey);
+      expect(stored.label).toBe('Ann');
+      expect(JSON.stringify(stored)).not.toContain(RECIPIENT_PASSPHRASE);
+    });
+
+    it('issuing twice for the same request gives the same slot', async () => {
+      const { join, slotId } = await ownerWithRecipient();
+      const again = await service.createInvite({ key: join.publicKey }, { role: 'writer' });
+      expect(again.slotId).toBe(slotId);
+      expect(service.invites().length).toBe(1);
+    });
+
+    it('a wrong passphrase is told apart from a missing slot', async () => {
+      await ownerWithRecipient();
+      await relock();
+      await expect(service.initializeVault({ type: 'recipient', passphrase: 'not it' })).rejects.toThrow(
+        /wrong passphrase/i,
+      );
+    });
+
+    it('a join key without a slot gets NoRecipientSlotError', async () => {
+      await createLockedVault();
+      await service.createJoinKey(RECIPIENT_PASSPHRASE);
+      await expect(
+        service.initializeVault({ type: 'recipient', passphrase: RECIPIENT_PASSPHRASE }),
+      ).rejects.toBeInstanceOf(NoRecipientSlotError);
+    });
+
+    it('a quick-unlock secret on a recipient device takes the recipient path', async () => {
+      const { slotId } = await ownerWithRecipient();
+      await relock();
+      await service.initializeVault({ type: 'secret', secret: RECIPIENT_PASSPHRASE });
+      expect(service.activeSlotId()).toBe(slotId);
+    });
+
+    describe('revoking re-keys the vault', () => {
+      it('moves to a new key id and retires the old key', async () => {
+        const { slotId } = await ownerWithRecipient();
+        const before = await vaultJson(dir);
+
+        await service.revokeInvite(slotId);
+
+        const after = await vaultJson(dir);
+        expect(after.keyId).not.toBe(before.keyId);
+        expect(after.retiredKeys?.map((k) => k.id)).toEqual([before.keyId]);
+        expect(slot(after, slotId).revokedAt).toEqual(expect.any(String));
+        expect('wrappedDek' in slot(after, slotId)).toBe(false);
+      });
+
+      it('the owner reads files from before and after, and so after the next unlock', async () => {
+        const { slotId } = await ownerWithRecipient();
+        const old = await service.encryptBinary(text('old'), 'doc', 'd-old');
+        await service.revokeInvite(slotId);
+        const fresh = await service.encryptBinary(text('new'), 'doc', 'd-new');
+        expect(await read(old, 'd-old')).toBe('old');
+        expect(await read(fresh, 'd-new')).toBe('new');
+
+        await relock();
+        await service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE });
+        expect(await read(old, 'd-old')).toBe('old');
+        expect(await read(fresh, 'd-new')).toBe('new');
+      });
+
+      it('the revoked recipient can remove the vault from the device, and only from the device', async () => {
+        const { slotId } = await ownerWithRecipient();
+        await service.revokeInvite(slotId);
+        await relock();
+        const deleteByHandle = vi.spyOn(service, 'deleteVaultByHandle');
+
+        await service.removeSharedVault(asHandle(dir));
+
+        expect(deleteByHandle).toHaveBeenCalledWith(asHandle(dir), { deleteBackups: false });
+        expect(await names(dir)).toEqual([]);
+        expect(await service.joinKeys()).toEqual([]);
+      });
+
+      it('the revoked recipient is told the share ended', async () => {
+        const { slotId } = await ownerWithRecipient();
+        await service.revokeInvite(slotId);
+        await relock();
+        await expect(
+          service.initializeVault({ type: 'recipient', passphrase: RECIPIENT_PASSPHRASE }),
+        ).rejects.toBeInstanceOf(VaultAccessEndedError);
+      });
+
+      it('a remaining recipient keeps access without a new invite, to old and new files', async () => {
+        await createLockedVault();
+        const kept = await service.createJoinKey(RECIPIENT_PASSPHRASE);
+        const gone = await service.createJoinKey('another recipient passphrase');
+        await service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE });
+        const { slotId: keptId } = await service.createInvite({ key: kept.publicKey }, { role: 'writer' });
+        const { slotId: goneId } = await service.createInvite({ key: gone.publicKey }, { role: 'writer' });
+        const old = await service.encryptBinary(text('old'), 'doc', 'd-old');
+        await service.revokeInvite(goneId);
+        const fresh = await service.encryptBinary(text('new'), 'doc', 'd-new');
+        await relock();
+
+        await service.initializeVault({ type: 'recipient', passphrase: RECIPIENT_PASSPHRASE });
+
+        expect(service.activeSlotId()).toBe(keptId);
+        expect(await read(old, 'd-old')).toBe('old');
+        expect(await read(fresh, 'd-new')).toBe('new');
+      });
+
+      it('the old key cannot read what is written after the switch', async () => {
+        const { slotId } = await ownerWithRecipient();
+        const before = await vaultJson(dir);
+        await service.revokeInvite(slotId);
+        const fresh = await service.encryptBinary(text('new'), 'doc', 'd-new');
+        // What the revoked recipient's device still holds: the old vault.json.
+        dir.addFile('vault.json', JSON.stringify(before));
+        await relock();
+
+        await service.initializeVault({ type: 'recipient', passphrase: RECIPIENT_PASSPHRASE });
+
+        await expect(read(fresh, 'd-new')).rejects.toBeInstanceOf(VaultCipherError);
+      });
+
+      it("the owner's slot of an earlier generation does not bring its key back", async () => {
+        const { slotId } = await ownerWithRecipient();
+        const [old] = (await vaultJson(dir)).keys.filter((s) => s.kind === 'passphrase');
+        await service.revokeInvite(slotId);
+        const fresh = await service.encryptBinary(text('new'), 'doc', 'd-new');
+        const info = await vaultJson(dir);
+        const spliced = { ...old, createdAt: '2999-01-01T00:00:00.000Z' };
+        const unlock = () => service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE });
+
+        // Next to the current one: the current one is used.
+        await relock();
+        dir.addFile('vault.json', JSON.stringify({ ...info, keys: [...info.keys, spliced] }));
+        await unlock();
+        expect(await read(fresh, 'd-new')).toBe('new');
+
+        // In its place: refused, and nothing is written.
+        await relock();
+        const replaced = JSON.stringify({
+          ...info,
+          keys: info.keys.map((s) => (s.kind === 'passphrase' ? spliced : s)),
+        });
+        dir.addFile('vault.json', replaced);
+        await expect(unlock()).rejects.toBeInstanceOf(VaultTamperedError);
+        expect(await fileText(dir, 'vault.json')).toBe(replaced);
+      });
+
+      it('an open session follows a re-key synced in from another device', async () => {
+        const { slotId } = await ownerWithRecipient();
+        const before = await vaultJson(dir);
+        await service.revokeInvite(slotId);
+        const rekeyed = await vaultJson(dir);
+        const fresh = await service.encryptBinary(text('new'), 'doc', 'd-new');
+
+        // This device unlocks the old generation, then a sync brings the new.
+        dir.addFile('vault.json', JSON.stringify(before));
+        await relock();
+        await service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE });
+        await expect(read(fresh, 'd-new')).rejects.toBeInstanceOf(VaultCipherError);
+        dir.addFile('vault.json', JSON.stringify(rekeyed));
+        await service.refreshFromStorage();
+
+        expect(service.isReady()).toBe(true);
+        expect(await read(fresh, 'd-new')).toBe('new');
+      });
+
+      it('a revoked recipient with the vault open is locked out when the re-key syncs in', async () => {
+        const { slotId } = await ownerWithRecipient();
+        const before = await vaultJson(dir);
+        await service.revokeInvite(slotId);
+        const rekeyed = await vaultJson(dir);
+
+        dir.addFile('vault.json', JSON.stringify(before));
+        await relock();
+        await service.initializeVault({ type: 'recipient', passphrase: RECIPIENT_PASSPHRASE });
+        dir.addFile('vault.json', JSON.stringify(rekeyed));
+        await service.refreshFromStorage();
+
+        expect(service.isReady()).toBe(false);
+        expect(service.lockReason()).toBe('access-ended');
+      });
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Every ciphertext is bound to its place
+  // ---------------------------------------------------------------------------
+
+  describe('file encryption', () => {
+    beforeEach(async () => {
+      await createLockedVault();
+      await service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE });
+    });
+
+    it('a document only decrypts under its own id', async () => {
+      const sealed = await service.encryptBinary(new TextEncoder().encode('doc'), 'doc', 'doc-a');
+      expect(new TextDecoder().decode(await service.decryptBinary(sealed, 'doc', 'doc-a'))).toBe('doc');
+      await expect(service.decryptBinary(sealed, 'doc', 'doc-b')).rejects.toBeInstanceOf(VaultCipherError);
+      await expect(service.decryptBinary(sealed, 'thumb', 'doc-a')).rejects.toBeInstanceOf(VaultCipherError);
+    });
+
+    it('an index file refuses a document ciphertext put in its place', async () => {
+      await service.writeEncrypted('manifest.enc', { items: [] });
+      expect(await service.readEncrypted('manifest.enc')).toEqual({ items: [] });
+
+      const doc = await service.encryptBinary(new TextEncoder().encode('{"items":[]}'), 'doc', 'manifest.enc');
+      dir.addFile('manifest.enc', new Uint8Array(doc));
+      await expect(service.readEncrypted('manifest.enc')).rejects.toBeInstanceOf(VaultCipherError);
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Revoked slots keep no secret
+  // ---------------------------------------------------------------------------
+
+  describe('revoked key slots', () => {
+    beforeEach(async () => {
+      await createLockedVault();
+      await service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE });
+    });
+
+    it('changing the passphrase strips the old slot in the stored vault.json', async () => {
+      const oldSlotId = service.activeSlotId()!;
+
+      await service.changePassphrase(PASSPHRASE, 'a new passphrase');
+
+      const stored = slot(await vaultJson(dir), oldSlotId) as unknown as Record<string, unknown>;
+      expect(stored['revokedAt']).toBeTruthy();
+      expect(stored['sig']).toEqual(expect.any(String));
+      for (const field of ['wrappedDek', 'wrappedSigningKey', 'saltB64', 'memoryKiB']) {
+        expect(field in stored).toBe(false);
+      }
+
+      // And the old passphrase no longer opens it; the new one does.
+      service.logout();
+      await select();
+      await expect(
+        service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE }),
+      ).rejects.toThrow();
+      await service.initializeVault({ type: 'passphrase', passphrase: 'a new passphrase' });
+      expect(service.isReady()).toBe(true);
+    });
+
+    it('revoking an invite strips its slot in the stored vault.json', async () => {
+      service.logout();
+      await select();
+      const join = await service.createJoinKey(RECIPIENT_PASSPHRASE);
+      await service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE });
+      const { slotId } = await service.createInvite({ key: join.publicKey }, { role: 'reader', label: 'Ann' });
+      expect('wrappedDek' in slot(await vaultJson(dir), slotId)).toBe(true);
+
+      await service.revokeInvite(slotId);
+
+      const stored = slot(await vaultJson(dir), slotId);
+      expect(stored).toEqual({
+        id: slotId,
+        kind: 'recipient',
+        role: 'reader',
+        label: 'Ann',
+        recipientKey: join.publicKey,
+        createdAt: expect.any(String),
+        revokedAt: expect.any(String),
+        sig: expect.any(String),
+      });
+      // Still listed for the owner's record.
+      expect(service.invites().map((s) => s.id)).toContain(slotId);
+
+      service.logout();
+      await select();
+      await expect(
+        service.initializeVault({ type: 'recipient', passphrase: RECIPIENT_PASSPHRASE, slotId }),
+      ).rejects.toBeInstanceOf(VaultAccessEndedError);
+      expect(service.isReady()).toBe(false);
+    });
+  });
+});
+
+/**
+ * The vault list merges the provider's folder scan with the registry. Building
+ * it must not touch the disk: a registry entry whose folder the user deleted
+ * used to be `restore`d, which recreated the folder empty on every start.
+ */
+describe('VaultService.listVaults', () => {
+  type Config = Record<string, unknown>;
+
+  let service: VaultService;
+  let kv: FakePersistence;
+  /** Folders the fake provider can find, by path. */
+  let folders: Map<string, InMemoryDirectoryHandle>;
+  let unreachable: Set<string>;
+  let native: {
+    type: string;
+    listVaults: ReturnType<typeof vi.fn>;
+    lookup?: ReturnType<typeof vi.fn>;
+    restore: ReturnType<typeof vi.fn>;
+    serialize: (h: { name: string }) => Config;
+    isSameVault: (a: Config, b: Config) => boolean;
+  };
+
+  const entry = (path: string) => ({ providerType: 'native', providerConfig: { path }, backups: [] });
+
+  function vaultFolder(path: string, name: string): void {
+    const dir = new InMemoryDirectoryHandle(path);
+    dir.addFile(
+      'vault.json',
+      JSON.stringify({ version: VAULT_FORMAT_VERSION, keys: [], id: `id-${name}`, name }),
+    );
+    folders.set(path, dir);
+  }
+
+  async function registry(): Promise<string[]> {
+    const list = (await kv.get<{ providerConfig: Config }[]>('vault')) ?? [];
+    return list.map((e) => e.providerConfig['path'] as string);
+  }
+
+  beforeEach(() => {
+    folders = new Map();
+    unreachable = new Set();
+    native = {
+      type: 'native',
+      listVaults: vi.fn(async () => []),
+      lookup: vi.fn(async (config: Config) => {
+        const path = config['path'] as string;
+        const handle = folders.get(path);
+        if (handle) return { status: 'found', handle };
+        return { status: unreachable.has(path) ? 'unreachable' : 'gone' };
+      }),
+      restore: vi.fn(async () => {
+        throw new Error('restore must not be called while listing');
+      }),
+      serialize: (h) => ({ path: h.name }),
+      isSameVault: (a, b) => a['path'] === b['path'],
+    };
+    kv = new FakePersistence();
+    TestBed.configureTestingModule({
+      providers: [
+        VaultService,
+        { provide: PersistenceService, useValue: kv },
+        {
+          provide: StorageService,
+          useValue: { getPrimaryProvider: () => native, get: () => native, list: () => [native] },
+        },
+        { provide: BackupService, useValue: backup },
+        { provide: QuickUnlockService, useValue: quickUnlock },
+      ],
+    });
+    service = TestBed.inject(VaultService);
+  });
+
+  it('lists a registered vault outside the scanned root by looking it up, not restoring it', async () => {
+    vaultFolder('/mnt/vaults/Papers', 'Papers');
+    await kv.set('vault', [entry('/mnt/vaults/Papers')]);
+
+    const vaults = await service.listVaults();
+
+    expect(vaults.map((v) => v.name)).toEqual(['Papers']);
+    expect(native.restore).not.toHaveBeenCalled();
+  });
+
+  it('forgets a registered vault whose folder is gone, and keeps one that is only unreachable', async () => {
+    vaultFolder('LOX/Kept', 'Kept');
+    unreachable.add('/mnt/usb/Travel');
+    const other = { providerType: 'google', providerConfig: { path: 'LOX/Deleted' }, backups: [] };
+    await kv.set('vault', [entry('LOX/Kept'), entry('LOX/Deleted'), entry('/mnt/usb/Travel'), other]);
+
+    const vaults = await service.listVaults();
+
+    expect(vaults.map((v) => v.name)).toEqual(['Kept']);
+    // Another provider's entry with the same path is not this provider's to drop.
+    expect(await registry()).toEqual(['LOX/Kept', '/mnt/usb/Travel', 'LOX/Deleted']);
+    expect(native.restore).not.toHaveBeenCalled();
+  });
+
+  it('leaves the registry untouched when nothing is gone', async () => {
+    unreachable.add('/mnt/usb/Travel');
+    await kv.set('vault', [entry('/mnt/usb/Travel')]);
+    const set = vi.spyOn(kv, 'set');
+
+    await service.listVaults();
+
+    expect(set).not.toHaveBeenCalled();
+  });
+
+  it('falls back to restore for a provider that cannot look up without creating', async () => {
+    vaultFolder('vault-a', 'Alpha');
+    native.lookup = undefined;
+    native.restore.mockImplementation(async (config: Config) => folders.get(config['path'] as string));
+    await kv.set('vault', [entry('vault-a')]);
+
+    const vaults = await service.listVaults();
+
+    expect(vaults.map((v) => v.name)).toEqual(['Alpha']);
+    expect(await registry()).toEqual(['vault-a']);
+  });
+});

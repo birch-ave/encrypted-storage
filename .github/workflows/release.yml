@@ -1,0 +1,35 @@
+# Publishes to npm when a tag such as v2.0.0 is pushed. npm trusts this workflow
+# itself (trusted publishing), so there is no token to store or leak, and records
+# which commit the package was built from (provenance).
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - name: Check that the tag matches the package version
+        run: test "$GITHUB_REF_NAME" = "v$(node -p "require('./projects/encrypted-storage/package.json').version")"
+      - run: npm ci
+      - run: npm run build
+      - run: npm test
+      # Trusted publishing needs npm 11.5.1 or later; Node 24 brings it.
+      - run: npm publish ./dist/encrypted-storage

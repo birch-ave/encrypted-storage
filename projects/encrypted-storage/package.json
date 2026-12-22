@@ -1,0 +1,58 @@
+{
+  "name": "@birch-ave/encrypted-storage",
+  "version": "2.0.0",
+  "description": "Client-side encrypted document vaults for Angular: storage, backup to the user's own cloud, and sharing",
+  "keywords": [
+    "angular",
+    "encryption",
+    "vault",
+    "end-to-end-encryption",
+    "aes-gcm",
+    "argon2",
+    "backup",
+    "local-first"
+  ],
+  "homepage": "https://github.com/birch-ave/encrypted-storage#readme",
+  "bugs": "https://github.com/birch-ave/encrypted-storage/issues",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/birch-ave/encrypted-storage.git",
+    "directory": "projects/encrypted-storage"
+  },
+  "license": "Apache-2.0",
+  "publishConfig": {
+    "access": "public"
+  },
+  "peerDependencies": {
+    "@angular/common": "^21.0.0 || ^22.0.0",
+    "@angular/core": "^21.0.0 || ^22.0.0",
+    "@capacitor/app": "^8.0.0",
+    "@capacitor/browser": "^8.0.0",
+    "@capacitor/core": "^8.0.0",
+    "@capacitor/filesystem": "^8.0.0",
+    "idb": "^8.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@capacitor/app": {
+      "optional": true
+    },
+    "@capacitor/browser": {
+      "optional": true
+    },
+    "@capacitor/core": {
+      "optional": true
+    },
+    "@capacitor/filesystem": {
+      "optional": true
+    }
+  },
+  "dependencies": {
+    "@zip.js/zip.js": "^2.25.1",
+    "hash-wasm": "4.12.0",
+    "tslib": "^2.3.0"
+  },
+  "sideEffects": [
+    "./src/lib/filesystem-access.ts",
+    "./src/lib/filesystem-access.js"
+  ]
+}

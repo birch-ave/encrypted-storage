@@ -1,0 +1,23 @@
+# Changelog
+
+Versions follow [Semantic Versioning](https://semver.org).
+
+## 2.0.0 - unreleased
+
+First public release. Folder vaults use format 4, single-file vaults format 1.
+
+Compared with the earlier, private `encrypted-storage` package:
+
+- The package is now called `@birch-ave/encrypted-storage`.
+- Removed `CryptoService.deriveMasterKey` and `CryptoService.derivePbkdf2Bits`.
+  Use `derivePbkdf2Kek`, which gives the same key as `deriveMasterKey`.
+- Security: restoring a backup of a vault that is already on the device takes
+  only what the owner signed. Before, whoever could write to the backup could
+  lock the owner out of the local copy.
+- Security: an index file missing from a backup is put back. Before, the vault's
+  own index was removed as well.
+- Security: repairing an altered `vault.json` always keeps an owner key slot the
+  passphrase opens, never goes back to a retired key, and refuses a vault id that
+  nothing confirms.
+- The key made for a join request is dropped from memory on lock.
+- Names are escaped in Google Drive queries and OneDrive paths.
