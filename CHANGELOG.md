@@ -2,6 +2,13 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
+## 2.0.1 - 2026-12-22
+
+- Export archives open in more unzip tools. Each file's size and checksum are now
+  written before its data, where tools that read a ZIP from front to back need
+  them. Archives made with 2.0.0 are complete; tools that go by the ZIP's central
+  directory, such as 7-Zip, open them.
+
 ## 2.0.0 - 2026-12-22
 
 First public release. Folder vaults use format 4, single-file vaults format 1.

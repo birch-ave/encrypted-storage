@@ -149,8 +149,12 @@ export class ExportArchiveWriter {
       // own from a blob: URL. STORE needs no compression worker anyway.
       useWebWorkers: false,
     };
+    // For the ZIP the files go into: sizes and CRC-32 in the local headers, not in
+    // a data descriptor after the data. Tools that read a ZIP front to back can't
+    // tell where a STORE entry ends otherwise. zip.js holds each entry back for it.
+    const filesOptions: ZipWriterConstructorOptions = { ...zipOptions, dataDescriptor: false };
     if (!options.password) {
-      this.#zip = new ZipWriter(forward, zipOptions);
+      this.#zip = new ZipWriter(forward, filesOptions);
       return;
     }
 
@@ -166,7 +170,7 @@ export class ExportArchiveWriter {
     // Awaited in close(); until then a failure surfaces through the pipe.
     entry.catch(() => {});
     this.#outer = { zip: outer, entry };
-    this.#zip = new ZipWriter(pipe.writable, zipOptions);
+    this.#zip = new ZipWriter(pipe.writable, filesOptions);
   }
 
   /**

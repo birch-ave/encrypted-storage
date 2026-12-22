@@ -657,7 +657,10 @@ vault format. Nothing in it uses the vault's keys.
   entries, an entry whose size is unknown when its header is written).
 
 **Without a password** the archive is one plain ZIP with the layout below, and
-each entry carries its CRC-32.
+each entry carries its CRC-32. Sizes and CRC-32 are in the local header, with no
+data descriptor, so a tool can read the archive from front to back. (Up to 2.0.0
+they followed the data in a descriptor. Read those archives by their central
+directory.)
 
 **With a password** the archive is nested, because ZIP never encrypts entry
 names:

@@ -94,6 +94,10 @@ describe('docs/vault.md: export archive', () => {
       }
     });
 
+    it('can be read from front to back: local headers carry sizes and CRC-32', () => {
+      expect(readForward(written.bytes)).toEqual(contents(zip));
+    });
+
     it('writes the manifest the document describes', () => {
       const manifest = JSON.parse(dec.decode(plainData(zip, entry(zip, 'manifest.json'))));
       expect(manifest.format).toBe('lox-export');
@@ -173,6 +177,10 @@ describe('docs/vault.md: export archive', () => {
       for (const file of manifest.files) {
         expect(await sha256Hex(plainData(inner, entry(inner, file.path)))).toBe(file.sha256);
       }
+    });
+
+    it('has an inner ZIP that can be read from front to back', () => {
+      expect(readForward(inner.bytes)).toEqual(contents(inner));
     });
 
     it('turns away a wrong password', async () => {
@@ -324,6 +332,34 @@ function parseZip(bytes: Uint8Array<ArrayBuffer>): ParsedZip {
     at = end + commentLength;
   }
   return { bytes, entries };
+}
+
+/** Every entry's name and data, by the central directory. */
+function contents(zip: ParsedZip): [string, Uint8Array][] {
+  return zip.entries.map((e) => [e.name, plainData(zip, e)]);
+}
+
+/**
+ * The same by the local headers alone, as a streaming unzip tool reads a ZIP.
+ * Such a tool can't tell where a STORE entry ends when its size only follows in
+ * a data descriptor; Java's ZipInputStream, for one, refuses those entries.
+ */
+function readForward(bytes: Uint8Array<ArrayBuffer>): [string, Uint8Array][] {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const found: [string, Uint8Array][] = [];
+  let at = 0;
+  while (view.getUint32(at, true) === 0x04034b50) {
+    if (view.getUint16(at + 6, true) & 0x0008) throw new Error('STORE entry with a data descriptor');
+    const nameEnd = at + 30 + view.getUint16(at + 26, true);
+    const start = nameEnd + view.getUint16(at + 28, true);
+    const data = bytes.slice(start, start + view.getUint32(at + 18, true));
+    if (view.getUint32(at + 22, true) !== data.byteLength) throw new Error('bad size');
+    if (view.getUint32(at + 14, true) !== crc32(data)) throw new Error('bad CRC-32');
+    found.push([dec.decode(bytes.subarray(at + 30, nameEnd)), data]);
+    at = start + data.byteLength;
+  }
+  if (view.getUint32(at, true) !== 0x02014b50) throw new Error('no central directory after the entries');
+  return found;
 }
 
 function entry(zip: ParsedZip, name: string): ZipEntry {
