@@ -2,7 +2,7 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
-## 2.0.0 - unreleased
+## 2.0.0 - 2026-12-22
 
 First public release. Folder vaults use format 4, single-file vaults format 1.
 
