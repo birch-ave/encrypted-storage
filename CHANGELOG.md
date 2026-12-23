@@ -2,7 +2,7 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
-## Unreleased
+## 2.0.2 - 2026-12-23
 
 - Merging two copies of `manifest.enc` or `assets.enc` keeps everything in them.
   Before, a sync removed whatever was not one of the lists the library knew, such
