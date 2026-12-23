@@ -412,6 +412,101 @@ describe('ManifestMerger', () => {
   });
 
   // ---------------------------------------------------------------------------
+  // What else an app keeps in an index
+  // ---------------------------------------------------------------------------
+  //
+  // The content of an index is the app's. A key the merge doesn't carry over is
+  // deleted on every device, since the merge is what they all sync to.
+
+  describe('document types and keys the merger does not know', () => {
+    const base = { version: 2, items: [], collections: [] };
+    const type = (id: string, name: string, updatedAt: string, more = {}) => ({ id, name, updatedAt, ...more });
+
+    /** Merges both ways round; the result must not depend on which side is the vault. */
+    async function bothWays(a: object, b: object): Promise<any> {
+      const [x, y] = [await encryptJson(a), await encryptJson(b)];
+      const one = await decryptJson(await merger.merge('manifest.enc', x, y));
+      const other = await decryptJson(await merger.merge('manifest.enc', y, x));
+      const sorted = (m: any) => ({
+        ...m,
+        docTypes: m.docTypes && [...m.docTypes].sort((p: any, q: any) => (p.id < q.id ? -1 : 1)),
+      });
+      expect(sorted(other)).toEqual(sorted(one));
+      return sorted(one);
+    }
+
+    it('leaves two equal copies as they are', async () => {
+      const manifest = { ...base, docTypes: [type('t', 'Warranty', '2026-01-01')], theme: { a: 1 } };
+      const backup = await encryptJson(manifest);
+      expect(await merger.merge('manifest.enc', await encryptJson(manifest), backup)).toBe(backup);
+    });
+
+    it('keeps the document types only one side has', async () => {
+      const docTypes = [type('t', 'Warranty', '2026-01-01')];
+      const result = await bothWays(
+        { ...base, docTypes },
+        { ...base, items: [{ id: 'a', updatedAt: '2026-01-02' }] },
+      );
+      expect(result.docTypes).toEqual(docTypes);
+      expect(result.items.length).toBe(1);
+    });
+
+    it('unions document types: the later change wins, a deletion always', async () => {
+      const result = await bothWays(
+        {
+          ...base,
+          docTypes: [
+            type('a', 'Old name', '2026-01-01'),
+            type('b', 'Deleted', '2026-01-01', { deletedAt: '2026-01-01' }),
+            type('c', 'Mine', '2026-01-01'),
+          ],
+        },
+        {
+          ...base,
+          docTypes: [
+            type('a', 'New name', '2026-02-01'),
+            type('b', 'Still here', '2026-03-01'),
+            type('d', 'Theirs', '2026-01-01'),
+          ],
+        },
+      );
+      expect(result.docTypes.map((t: any) => t.name)).toEqual(['New name', 'Deleted', 'Mine', 'Theirs']);
+    });
+
+    it('unions a list of records it does not know', async () => {
+      const result = await decryptJson(
+        await merger.merge(
+          'manifest.enc',
+          await encryptJson({ ...base, labels: [{ id: 'x', updatedAt: '2026-01-01' }] }),
+          await encryptJson({ ...base, labels: [{ id: 'y', updatedAt: '2026-01-01' }] }),
+        ),
+      );
+      expect(result.labels.map((l: any) => l.id)).toEqual(['x', 'y']);
+    });
+
+    it('keeps other values, and settles on the same one on every device when they differ', async () => {
+      const result = await bothWays(
+        { ...base, onlyHere: true, same: ['x'], differs: { sort: 'date' } },
+        { ...base, onlyThere: 0, same: ['x'], differs: { sort: 'name' } },
+      );
+      expect(result).toMatchObject({ onlyHere: true, onlyThere: 0, same: ['x'] });
+      expect(['date', 'name']).toContain(result.differs.sort);
+    });
+
+    it('does the same for assets.enc', async () => {
+      const result = await decryptJson(
+        await merger.merge(
+          'assets.enc',
+          await encryptJson({ version: 1, assets: [], vehicles: [{ id: 'v' }] }, 'assets.enc'),
+          await encryptJson({ version: 1, assets: [{ id: 'a' }] }, 'assets.enc'),
+        ),
+        'assets.enc',
+      );
+      expect(result).toEqual({ version: 1, assets: [{ id: 'a' }], vehicles: [{ id: 'v' }] });
+    });
+  });
+
+  // ---------------------------------------------------------------------------
   // vault.json
   // ---------------------------------------------------------------------------
 

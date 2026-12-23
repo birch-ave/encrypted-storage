@@ -6,6 +6,18 @@ import { assertSupportedVaultFormat } from '../vault.types';
 /** Files this merger knows how to reconcile. */
 const MERGEABLE = new Set(['manifest.enc', 'assets.enc', 'vault.json']);
 
+/** The lists each index is known to hold, all of records with an `id`. */
+const MANIFEST_LISTS = ['items', 'collections', 'docTypes'];
+const ASSETS_LISTS = ['insurances', 'banks', 'assets'];
+
+/** Whether `value` is a list whose entries all have an `id`, so two of them can be unioned. */
+function isRecordList(value: unknown): boolean {
+  return (
+    Array.isArray(value) &&
+    value.every((v) => !!v && typeof v === 'object' && typeof (v as { id?: unknown }).id === 'string')
+  );
+}
+
 /**
  * `value` with every list of id-keyed records sorted by id, recursively, so two
  * copies holding the same records in another order compare equal.
@@ -13,10 +25,7 @@ const MERGEABLE = new Set(['manifest.enc', 'assets.enc', 'vault.json']);
 function normalizeRecords(value: unknown): unknown {
   if (Array.isArray(value)) {
     const items = value.map(normalizeRecords);
-    const keyed = items.every(
-      (v) => !!v && typeof v === 'object' && typeof (v as { id?: unknown }).id === 'string',
-    );
-    return keyed
+    return isRecordList(items)
       ? [...items].sort((a, b) => ((a as { id: string }).id < (b as { id: string }).id ? -1 : 1))
       : items;
   }
@@ -69,8 +78,9 @@ export class ManifestMerger {
 
   /**
    * Merges two versions of one file.
-   * - `manifest.enc` → union items and collections by `id`, latest `updatedAt` wins
+   * - `manifest.enc` → union items, collections and document types by `id`, latest `updatedAt` wins
    * - `assets.enc` → union insurances/banks/assets by `id`
+   * - both → whatever else the app keeps in them is carried over (see `#mergeIndex`)
    * - `vault.json` → union of the owner-signed key slots (see `mergeVaultInfos`)
    *
    * Throws for anything else, and for an encrypted path when this merger has
@@ -109,10 +119,7 @@ export class ManifestMerger {
     const primary = await this.#decryptJson(path, primaryData);
     const backup = await this.#decryptJson(path, backupData);
 
-    const merged = {
-      version: Math.max(primary.version ?? 1, backup.version ?? 1),
-      ...this.#mergeLists(primary, backup, ['items', 'collections']),
-    };
+    const merged = this.#mergeIndex(primary, backup, MANIFEST_LISTS);
 
     return this.#unchangedOr(merged, [primary, primaryData], [backup, backupData], () =>
       this.#encryptJson(path, merged),
@@ -123,10 +130,7 @@ export class ManifestMerger {
     const primary = await this.#decryptJson(path, primaryData);
     const backup = await this.#decryptJson(path, backupData);
 
-    const merged = {
-      version: Math.max(primary.version ?? 1, backup.version ?? 1),
-      ...this.#mergeLists(primary, backup, ['insurances', 'banks', 'assets']),
-    };
+    const merged = this.#mergeIndex(primary, backup, ASSETS_LISTS);
 
     return this.#unchangedOr(merged, [primary, primaryData], [backup, backupData], () =>
       this.#encryptJson(path, merged),
@@ -178,17 +182,39 @@ export class ManifestMerger {
   }
 
   /**
-   * The union of each named list, for the lists at least one side has. A list
-   * neither side has stays absent, so the result can compare equal to an input
-   * (see `#unchangedOr`).
+   * Both copies of an index, key by key, for every key at least one side has.
+   *
+   * What an index holds is up to the app, and a newer app may keep something
+   * this build has never heard of. A key left out here would be deleted on
+   * every device, so none is:
+   * - `version`: the higher one.
+   * - `lists`, and any other list of id-keyed records: the union by id.
+   * - a key only one side has: as it is.
+   * - any other value that differs: the one whose canonical JSON sorts last.
+   *   Nothing says which is newer, and taking "the primary's" would have two
+   *   devices overwrite each other for ever. An app that wants the latest
+   *   change to win keeps such values as records with an `updatedAt`.
+   *
+   * A key neither side has stays absent, so the result can compare equal to an
+   * input (see `#unchangedOr`). A key removed on one side comes back from the
+   * other: the merge can't tell that from one not arrived yet.
    */
-  #mergeLists(primary: any, backup: any, keys: string[]): Record<string, unknown[]> {
-    const out: Record<string, unknown[]> = {};
-    for (const key of keys) {
-      if (primary[key] === undefined && backup[key] === undefined) continue;
-      out[key] = this.#mergeById(primary[key] ?? [], backup[key] ?? []);
+  #mergeIndex(primary: any, backup: any, lists: string[]): Record<string, unknown> {
+    const merged = new Map<string, unknown>([
+      ['version', Math.max(primary.version ?? 1, backup.version ?? 1)],
+    ]);
+    for (const key of new Set([...lists, ...Object.keys(primary), ...Object.keys(backup)])) {
+      const [a, b] = [primary[key], backup[key]];
+      if (key === 'version' || (a === undefined && b === undefined)) continue;
+      if (lists.includes(key) || (isRecordList(a) && isRecordList(b))) {
+        merged.set(key, this.#mergeById(a ?? [], b ?? []));
+      } else if (a === undefined || b === undefined) {
+        merged.set(key, a === undefined ? b : a);
+      } else {
+        merged.set(key, canonicalJson(b) > canonicalJson(a) ? b : a);
+      }
     }
-    return out;
+    return Object.fromEntries(merged);
   }
 
   /**

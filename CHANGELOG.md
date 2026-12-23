@@ -2,6 +2,13 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
+## Unreleased
+
+- Merging two copies of `manifest.enc` or `assets.enc` keeps everything in them.
+  Before, a sync removed whatever was not one of the lists the library knew, such
+  as an app's own document types, from every device. Devices on an older version
+  still do, so update all apps that open a vault before relying on this.
+
 ## 2.0.1 - 2026-12-22
 
 - Export archives open in more unzip tools. Each file's size and checksum are now

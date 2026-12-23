@@ -52,7 +52,7 @@ The backup engine uses a **three-way merge** based on SHA-256 hashes stored in a
 
 `BackupService.syncReports` exposes what each destination's last run trashed, rejected and held; `needsAttention` is true while a held deletion or a rejected file waits.
 
-**Smart merge for structured files** (`manifest.enc`, `assets.enc`): The engine decrypts both versions, unions items by ID with latest-wins on `updatedAt`, and re-encrypts. Two devices adding different documents offline will auto-merge on reconnect — no user intervention needed.
+**Smart merge for structured files** (`manifest.enc`, `assets.enc`): The engine decrypts both versions, unions items by ID with latest-wins on `updatedAt`, and re-encrypts. Two devices adding different documents offline will auto-merge on reconnect — no user intervention needed. Whatever else an app keeps in these files is carried over too: any list of records with an `id` is unioned the same way, and a key only one side has is kept. For another value that differs, every device settles on the same one, but not necessarily the latest; keep such values as records with an `id` and `updatedAt` if the latest must win. Records are deleted by setting `deletedAt`; a record or key that is just left out comes back from the other side.
 
 **`vault.json`** is synced too — a backup has to be self-describing to be restorable — and merged as plaintext: key slots are unioned (revocations always win), the later rename wins. Of two copies with different keys (`keyId`), the one that lists the other's key as retired wins. Two that do not know each other's key, or a copy written by a newer version, are not merged: the path is reported as an error and both copies stay as they are.
 
