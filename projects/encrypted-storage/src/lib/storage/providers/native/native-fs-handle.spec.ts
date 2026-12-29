@@ -378,15 +378,49 @@ describe('createCapacitorFs over an in-place writer', () => {
     expect(isExcludedFromBackup(`vaults/v1/${leftovers[0]}`)).toBe(true);
   });
 
+  it('keeps the temporary when a failed rename has already deleted the target', async () => {
+    const plugin = new FakeCapacitorPlugin();
+    const adapted = createCapacitorFs(plugin);
+    await adapted.writeFile({ path: 'v1/vault.json', data: enc('old') });
+    plugin.rename = async o => {
+      plugin.inner.files.delete(o.to);
+      throw new Error('rename failed');
+    };
+
+    await expect(adapted.writeFile({ path: 'v1/vault.json', data: enc('new') })).rejects.toThrow(
+      'rename failed',
+    );
+    expect([...plugin.inner.files.values()].map(dec)).toEqual(['new']);
+  });
+
+  it('puts the file in place with the shell\'s atomic replace where there is one', async () => {
+    const plugin = new FakeCapacitorPlugin();
+    plugin.rename = async () => {
+      throw new Error('must not be used');
+    };
+    const replaced: string[] = [];
+    const adapted = createCapacitorFs(plugin, async o => {
+      replaced.push(`${o.directory}:${o.to}`);
+      plugin.inner.files.set(o.to, plugin.inner.files.get(o.from)!);
+      plugin.inner.files.delete(o.from);
+    });
+
+    await adapted.writeFile({ path: 'v1/vault.json', directory: 'DOCUMENTS', data: enc('new') });
+    expect(replaced).toEqual(['DOCUMENTS:v1/vault.json']);
+    expect([...plugin.inner.files.keys()]).toEqual(['v1/vault.json']);
+  });
+
   it('removes the temporary when the write itself fails', async () => {
     const plugin = new FakeCapacitorPlugin();
     const adapted = createCapacitorFs(plugin);
     await adapted.mkdir({ path: 'vaults/v1', recursive: true });
+    await adapted.writeFile({ path: 'vaults/v1/x.bin', data: enc('old') });
     plugin.rename = async () => {
       throw new Error('rename failed');
     };
     await expect(adapted.writeFile({ path: 'vaults/v1/x.bin', data: enc('x') })).rejects.toThrow();
-    expect([...plugin.inner.files.keys()].filter(k => k.startsWith('vaults/v1/'))).toEqual([]);
+    expect([...plugin.inner.files.keys()]).toEqual(['vaults/v1/x.bin']);
+    expect(dec(stored(plugin.inner, 'vaults/v1/x.bin'))).toBe('old');
   });
 });
 

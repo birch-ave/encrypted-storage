@@ -28,7 +28,8 @@ export interface CapacitorFilesystemPlugin {
   /**
    * Moves `from` onto `to`, replacing an existing file. Used for atomic writes;
    * the real plugin's Android/iOS implementations delete the target and then
-   * rename, so no truncated body is ever visible.
+   * rename, so no truncated body is ever visible, but for a moment there is no
+   * file at all (see {@link AtomicReplace}).
    */
   rename(options: { from: string; to: string; directory?: string; toDirectory?: string }): Promise<void>;
   stat(options: {
@@ -38,6 +39,13 @@ export interface CapacitorFilesystemPlugin {
   /** Present on the real plugin; absent on older fakes, hence optional. */
   getUri?(options: { path: string; directory?: string }): Promise<{ uri: string }>;
 }
+
+/**
+ * Flushes the file `from` to the disk and moves it onto `to` in one step, so
+ * that `to` is always either the old file or the complete new one. Paths are
+ * relative to `directory`. Rejects without touching `to` when either fails.
+ */
+export type AtomicReplace = (options: { from: string; to: string; directory?: string }) => Promise<void>;
 
 /**
  * Adapts `@capacitor/filesystem` to `NativeFs`.
@@ -66,13 +74,21 @@ export interface CapacitorFilesystemPlugin {
  * shadows the real file. It is deliberately not hidden from `readdir`: the
  * adapter stays an honest view of the disk.
  *
- * Residual window: the plugin's `rename` deletes the target before moving the
- * temporary onto it, so a kill exactly in between leaves no target but a
- * complete temporary. The vault refuses to create a new vault in a folder that
- * still holds `manifest.enc` or documents, so that surfaces as an error with the
- * data recoverable from the temporary — never as a silently re-keyed vault.
+ * The plugin's `rename` deletes the target before moving the temporary onto it,
+ * and nothing in it flushes to the disk. A shell that has a real replace passes
+ * it as `replace`. Without one, a kill exactly in between leaves no target but a
+ * complete temporary, which `VaultService` puts back for `vault.json` and the
+ * encrypted index files; a power cut can still leave an incomplete file.
  */
-export function createCapacitorFs(plugin: CapacitorFilesystemPlugin): NativeFs {
+export function createCapacitorFs(plugin: CapacitorFilesystemPlugin, replace?: AtomicReplace): NativeFs {
+  const place = (from: string, to: string, directory?: string): Promise<void> =>
+    replace ? replace({ from, to, directory }) : plugin.rename({ from, to, directory, toDirectory: directory });
+  const exists = (path: string, directory?: string): Promise<boolean> =>
+    plugin.stat({ path, directory }).then(
+      () => true,
+      () => false,
+    );
+
   let tempCounter = 0;
   const tails = new Map<string, Promise<unknown>>();
   const serialized = <T>(options: { path: string; directory?: string }, op: () => Promise<T>): Promise<T> => {
@@ -97,12 +113,18 @@ export function createCapacitorFs(plugin: CapacitorFilesystemPlugin): NativeFs {
         const temp = `${rest.path}${suffix}`;
         const { directory } = rest;
         let uri: string;
+        let written = false;
         try {
           ({ uri } = await plugin.writeFile({ ...rest, path: temp, data: bytesToBase64(data) }));
-          await plugin.rename({ from: temp, to: rest.path, directory, toDirectory: directory });
+          written = true;
+          await place(temp, rest.path, directory);
         } catch (err) {
-          // Best effort: a temporary that survives anyway is skipped by every walk.
-          await plugin.deleteFile({ path: temp, directory }).catch(() => {});
+          // A failed rename may have deleted the target already, and then the
+          // temporary is the only copy. Otherwise it goes, best effort: one that
+          // survives anyway is skipped by every walk.
+          if (!written || (await exists(rest.path, directory))) {
+            await plugin.deleteFile({ path: temp, directory }).catch(() => {});
+          }
           throw err;
         }
         return { uri: uri.endsWith(suffix) ? uri.slice(0, -suffix.length) : uri };

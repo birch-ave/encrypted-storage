@@ -120,7 +120,7 @@ export {
 } from './lib/storage/providers/native/native-fs-handle';
 export type { NativeFs, NativeDirEntry } from './lib/storage/providers/native/native-fs';
 export { createCapacitorFs } from './lib/storage/providers/native/capacitor-fs';
-export type { CapacitorFilesystemPlugin } from './lib/storage/providers/native/capacitor-fs';
+export type { AtomicReplace, CapacitorFilesystemPlugin } from './lib/storage/providers/native/capacitor-fs';
 export { electronFs, isElectronFsAvailable } from './lib/storage/providers/native/electron-fs';
 export type { NativeFsBridge } from './lib/storage/providers/native/electron-fs';
 export { GoogleStorageProvider } from './lib/storage/providers/google/google-storage.provider';

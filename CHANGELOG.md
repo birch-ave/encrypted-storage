@@ -2,6 +2,18 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
+## Unreleased
+
+- An index file (`manifest.enc`, `assets.enc`) that an interrupted save on a phone
+  left missing is put back from the complete temporary file, as `vault.json`
+  already was. Temporary files that a later save made outdated are removed.
+- `fileExists` returns false only when the file is not there, and throws when it
+  could not look. Before, a locked file counted as missing, and an app that then
+  wrote a new one lost what was in it.
+- When a save fails on a phone after the old file is gone, the new content is kept.
+- `createCapacitorFs` takes an optional `AtomicReplace`. An app that ships a
+  Capacitor plugin named `AtomicFile` with a `replace` method gets it by itself.
+
 ## 2.0.2 - 2026-12-23
 
 - Merging two copies of `manifest.enc` or `assets.enc` keeps everything in them.

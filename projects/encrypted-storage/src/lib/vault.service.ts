@@ -2735,28 +2735,106 @@ export class VaultService {
     return this.#cipher;
   }
 
-  /** Checks whether a file exists in the vault directory. */
+  /**
+   * Checks whether a file exists in the vault directory.
+   *
+   * False means it is certainly not there. Any other failure to look, such as a
+   * locked file or a missing permission, throws: a caller that took it for a
+   * missing file would write a new one over it. An encrypted index file whose
+   * write was cut short is put back first (see {@link #recoverFromTemp}).
+   */
   async fileExists(file: string): Promise<boolean> {
     try {
-      await this.vault()!.dir!.handle.getFileHandle(file, {
-        create: false,
-      });
-      return Promise.resolve(true);
+      await this.vault()!.dir!.handle.getFileHandle(file, { create: false });
+      return true;
     } catch (e) {
-      return Promise.resolve(false);
+      if (!isNotFoundError(e)) throw e;
+      return (await this.#recoverFromTemp(file)) !== null;
     }
   }
 
   /**
    * Reads a JSON file from the vault, decrypts and decompresses it, and returns the parsed object.
+   * Throws a `NotFoundError` when there is no such file.
    * @param file - File name relative to the vault root.
    */
   async readEncrypted<T>(file: string): Promise<T> {
-    const encHandle = await this.vault()!.dir!.handle.getFileHandle(file, {
-      create: false,
-    });
-    const data = await (await encHandle.getFile()).arrayBuffer();
+    let data: ArrayBuffer;
+    try {
+      const encHandle = await this.vault()!.dir!.handle.getFileHandle(file, { create: false });
+      data = await (await encHandle.getFile()).arrayBuffer();
+    } catch (e) {
+      const recovered = isNotFoundError(e) ? await this.#recoverFromTemp(file) : null;
+      if (!recovered) throw e;
+      data = recovered;
+    }
     return this.#requireCipher().openJson<T>(purposeOfFile(file), file, data);
+  }
+
+  /** The temporaries native writes of `file` left in `dir`; see `capacitor-fs.ts`. */
+  async #tempsOf(dir: FileSystemDirectoryHandle, file: string): Promise<string[]> {
+    const names = await entryNames(dir);
+    return names.filter((n) => n.startsWith(`${file}.tmp-`) && /^\d+-\d+$/.test(n.slice(file.length + 5)));
+  }
+
+  /**
+   * Restores a missing encrypted JSON file from a write that was cut short
+   * between deleting the old file and renaming the new one, as
+   * {@link #recoverVaultJsonFromTemp} does for `vault.json`.
+   *
+   * The newest temporary that decrypts as this very file is complete and ours;
+   * any other is ignored. Returns its bytes, or null when there is none. A
+   * reader gets the bytes too, but nothing is written.
+   */
+  async #recoverFromTemp(file: string): Promise<ArrayBuffer | null> {
+    const dir = this.vault()?.dir?.handle;
+    const cipher = this.#cipher;
+    if (!dir || !cipher) return null;
+    let best: { data: ArrayBuffer; modified: number; name: string } | null = null;
+    for (const name of await this.#tempsOf(dir, file)) {
+      try {
+        const temp = await (await dir.getFileHandle(name, { create: false })).getFile();
+        const data = await temp.arrayBuffer();
+        await cipher.openJson(purposeOfFile(file), file, data);
+        if (
+          !best ||
+          temp.lastModified > best.modified ||
+          (temp.lastModified === best.modified &&
+            name.localeCompare(best.name, 'en', { numeric: true }) > 0)
+        ) {
+          best = { data, modified: temp.lastModified, name };
+        }
+      } catch {
+        // An incomplete or unreadable temporary is not a candidate.
+      }
+    }
+    if (!best) return null;
+    if (!this.isReadOnly()) {
+      const target = await dir.getFileHandle(file, { create: true });
+      await this.#writeBytesRaw(target, new Uint8Array(best.data));
+    }
+    return best.data;
+  }
+
+  /**
+   * Deletes temporaries of `file` that are older than the file itself, so that
+   * {@link #recoverFromTemp} never brings back an outdated version. Best effort.
+   */
+  async #removeStaleTemps(file: string): Promise<void> {
+    // Another write may be about to rename its own temporary.
+    if (this.#writesInFlight > 1) return;
+    try {
+      const dir = this.vault()!.dir!.handle;
+      const temps = await this.#tempsOf(dir, file);
+      if (!temps.length) return;
+      const { lastModified } = await (await dir.getFileHandle(file, { create: false })).getFile();
+      for (const name of temps) {
+        const temp = await (await dir.getFileHandle(name, { create: false })).getFile();
+        if (temp.lastModified < lastModified) await dir.removeEntry(name);
+      }
+    } catch (e) {
+      console.warn(`[VaultService] Could not clean up after an interrupted write of ${file}:`, e);
+    }
   }
 
   /**
@@ -2771,6 +2849,7 @@ export class VaultService {
       const enc = await this.#requireCipher().sealJson(purposeOfFile(file), file, data);
       const encHandle = await this.vault()!.dir!.handle.getFileHandle(file, { create: true });
       await this.#writeBytesRaw(encHandle, new Uint8Array(enc));
+      await this.#removeStaleTemps(file);
     } finally {
       this.#writesInFlight--;
     }

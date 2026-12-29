@@ -451,6 +451,67 @@ describe('VaultService', () => {
       expect(JSON.parse(original).version).toBe(4);
     });
 
+    describe('an index file cut short by an interrupted rename', () => {
+      const bytesOf = async (name: string) =>
+        new Uint8Array(await (await (await dir.getFileHandle(name)).getFile()).arrayBuffer());
+
+      /** An open vault whose `manifest.enc` is gone, with these versions of it left as temporaries. */
+      async function interrupted(...versions: string[]): Promise<void> {
+        await createLockedVault();
+        await service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE });
+        await service.writeEncrypted('manifest.enc', { v: 'initial' });
+        const bodies: Uint8Array[] = [];
+        for (const v of versions) {
+          await service.writeEncrypted('manifest.enc', { v });
+          bodies.push(await bytesOf('manifest.enc'));
+        }
+        await dir.removeEntry('manifest.enc');
+        bodies.forEach((body, i) => dir.addFile(`manifest.enc.tmp-1700000000000-${i}`, body));
+      }
+
+      it('is there again, from the newest temporary that opens', async () => {
+        await interrupted('old', 'new');
+        dir.addFile('manifest.enc.tmp-1700000000001-0', 'cut short');
+        dir.addFile('assets.enc.tmp-1700000000001-1', await bytesOf('manifest.enc.tmp-1700000000000-0'));
+
+        expect(await service.fileExists('manifest.enc')).toBe(true);
+        expect(dir.hasFile('manifest.enc')).toBe(true);
+        expect(await service.readEncrypted('manifest.enc')).toEqual({ v: 'new' });
+      });
+
+      it('is recovered by reading it alone', async () => {
+        await interrupted('only');
+        expect(await service.readEncrypted('manifest.enc')).toEqual({ v: 'only' });
+        expect(dir.hasFile('manifest.enc')).toBe(true);
+      });
+
+      it('never comes back from a temporary that a later write made outdated', async () => {
+        await interrupted('old');
+        const temp = 'manifest.enc.tmp-1700000000000-0';
+        await new Promise(resolve => setTimeout(resolve, 20));
+        await service.writeEncrypted('manifest.enc', { v: 'new' });
+        expect(dir.hasFile(temp)).toBe(false);
+        expect(await service.readEncrypted('manifest.enc')).toEqual({ v: 'new' });
+      });
+
+      it('stays missing when no temporary opens', async () => {
+        await interrupted();
+        dir.addFile('manifest.enc.tmp-1700000000001-0', 'cut short');
+        expect(await service.fileExists('manifest.enc')).toBe(false);
+        await expect(service.readEncrypted('manifest.enc')).rejects.toMatchObject({
+          name: 'NotFoundError',
+        });
+        expect(dir.hasFile('manifest.enc')).toBe(false);
+      });
+
+      it('is not reported missing when looking for it fails', async () => {
+        await interrupted('x');
+        const busy = new Error('EBUSY: resource busy or locked');
+        vi.spyOn(dir, 'getFileHandle').mockRejectedValue(busy);
+        await expect(service.fileExists('manifest.enc')).rejects.toBe(busy);
+      });
+    });
+
     it('refuses a vault.json without the fields every vault has', async () => {
       await select();
       dir.addFile('vault.json', '{}');

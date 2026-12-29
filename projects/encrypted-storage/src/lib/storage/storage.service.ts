@@ -1,12 +1,12 @@
 import { inject, Injectable } from '@angular/core';
-import { Capacitor } from '@capacitor/core';
+import { Capacitor, registerPlugin } from '@capacitor/core';
 import { Filesystem } from '@capacitor/filesystem';
 import { StorageProvider } from './storage-provider';
 import { OpfsStorageProvider } from './providers/opfs/opfs-storage.provider';
 import { LocalStorageProvider } from './providers/local/local-storage.provider';
 import { NativeStorageProvider } from './providers/native/native-storage.provider';
 import { NativeFs } from './providers/native/native-fs';
-import { CapacitorFilesystemPlugin, createCapacitorFs } from './providers/native/capacitor-fs';
+import { AtomicReplace, CapacitorFilesystemPlugin, createCapacitorFs } from './providers/native/capacitor-fs';
 import { electronFs, isElectronFsAvailable } from './providers/native/electron-fs';
 import { GoogleStorageProvider } from './providers/google/google-storage.provider';
 import { GDriveApiService } from './providers/google/gdrive-api.service';
@@ -33,10 +33,20 @@ import { ENABLED_BACKUP_PROVIDERS } from '../provide-encrypted-storage';
  */
 function resolveNativeFs(): NativeFs | null {
   if (Capacitor.getPlatform() !== 'web') {
-    return createCapacitorFs(Filesystem as unknown as CapacitorFilesystemPlugin);
+    return createCapacitorFs(Filesystem as unknown as CapacitorFilesystemPlugin, resolveAtomicReplace());
   }
   if (isElectronFsAvailable()) return electronFs();
   return null;
+}
+
+/**
+ * The replace of an `AtomicFile` plugin, if the app brings one. It is not part of
+ * `@capacitor/filesystem`, so an app has to ship it itself.
+ */
+function resolveAtomicReplace(): AtomicReplace | undefined {
+  if (!Capacitor.isPluginAvailable('AtomicFile')) return undefined;
+  const plugin = registerPlugin<{ replace: AtomicReplace }>('AtomicFile');
+  return options => plugin.replace(options);
 }
 
 @Injectable({ providedIn: 'root' })
