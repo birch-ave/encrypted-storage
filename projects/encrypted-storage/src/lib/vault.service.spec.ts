@@ -419,9 +419,219 @@ describe('VaultService', () => {
     });
   });
 
+  describe('previous copies of the key files', () => {
+    const COPIES = '.lox-copies';
+    const open = () => service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE });
+    const ids = (m: { items: { id: string }[] }) => m.items.map((i) => i.id).sort();
+    const read = () => service.readEncrypted<{ items: any[]; collections: any[] }>('manifest.enc');
+    const write = (...list: object[]) =>
+      service.writeEncrypted('manifest.enc', { version: 2, items: list, collections: [] });
+    const item = (id: string, updatedAt = '2026-01-01T00:00:00.000Z') => ({ id, fileName: `${id}.pdf`, updatedAt });
+    const conflictCopies = async () => (await names(dir)).filter((n) => n.includes('.sync-conflict-'));
+
+    async function addDoc(id: string, text: string): Promise<void> {
+      const docs = await dir.getDirectoryHandle('docs', { create: true });
+      docs.addFile(`${id}.enc`, new Uint8Array(await service.encryptBinary(new TextEncoder().encode(text), 'doc', id)));
+    }
+
+    /** A vault closed after two saves, so a copy of the first one exists. */
+    async function closedVault(): Promise<void> {
+      await select();
+      await open();
+      await addDoc('a', '%PDF-1.7 a');
+      await write(item('a'));
+      await write(item('a'), item('gone', '2026-01-02T00:00:00.000Z'));
+      service.logout();
+      await select();
+    }
+
+    describe('vault.json', () => {
+      for (const [label, damaged] of [
+        ['cut short', (s: string) => s.slice(0, 40)],
+        ['empty', () => ''],
+        ['zeroed', (s: string) => '\0'.repeat(s.length)],
+      ] as const) {
+        it(`opens from the copy when it is ${label}`, async () => {
+          await createLockedVault();
+          const original = await fileText(dir, 'vault.json');
+          dir.addFile('vault.json', damaged(original));
+
+          expect((await service.readVaultInfo(asHandle(dir)))?.id).toBe(JSON.parse(original).id);
+          await open();
+
+          expect(service.isReady()).toBe(true);
+          expect(JSON.parse(await fileText(dir, 'vault.json'))).toEqual(JSON.parse(original));
+        });
+      }
+
+      it('opens from the copy when it is missing next to documents', async () => {
+        await closedVault();
+        await dir.removeEntry('vault.json');
+        await open();
+        expect(ids(await read())).toEqual(['a', 'gone']);
+      });
+
+      it('opens from the copy when a damaged slot no longer opens', async () => {
+        await createLockedVault();
+        const info = JSON.parse(await fileText(dir, 'vault.json'));
+        const good = info.keys[0].wrappedDek.data;
+        info.keys[0].wrappedDek.data = (good[0] === 'A' ? 'B' : 'A') + good.slice(1);
+        dir.addFile('vault.json', JSON.stringify(info));
+
+        await open();
+        expect(service.isReady()).toBe(true);
+        expect(JSON.parse(await fileText(dir, 'vault.json')).keys[0].wrappedDek.data).toBe(good);
+      });
+
+      it('is not left without an owner slot when its conflict copy is damaged too', async () => {
+        await createLockedVault();
+        const info = JSON.parse(await fileText(dir, 'vault.json'));
+        info.keys[0].createdAt = '2020-01-01T00:00:00.000Z'; // no longer what was signed
+        dir.addFile('vault.json', JSON.stringify(info));
+        dir.addFile('vault.sync-conflict-20260902-101500-ABCDEFG.json', JSON.stringify(info));
+        await dir.removeEntry(COPIES);
+
+        await open();
+        expect(service.isReady()).toBe(true);
+        expect(JSON.parse(await fileText(dir, 'vault.json')).keys).toHaveLength(1);
+      });
+
+      it('never lets a replaced passphrase back in', async () => {
+        await select();
+        await open();
+        await service.changePassphrase(PASSPHRASE, 'a new passphrase');
+        service.logout();
+        await select();
+        await expect(open()).rejects.toThrow();
+        dir.addFile('vault.json', 'damaged');
+        await expect(open()).rejects.toThrow();
+        await service.initializeVault({ type: 'passphrase', passphrase: 'a new passphrase' });
+        expect(service.isReady()).toBe(true);
+      });
+
+      it('does not turn a new vault in an emptied folder into the old one', async () => {
+        await createLockedVault();
+        const old = JSON.parse(await fileText(dir, 'vault.json')).id;
+        for (const name of await names(dir)) if (name !== COPIES) await dir.removeEntry(name);
+        await service.initializeVault({ type: 'passphrase', passphrase: 'another' });
+        expect(JSON.parse(await fileText(dir, 'vault.json')).id).not.toBe(old);
+      });
+    });
+
+    describe('manifest.enc', () => {
+      it('is restored from the copy when damaged, and lists documents the copy lacks', async () => {
+        await closedVault();
+        await open();
+        await addDoc('later', '%PDF-1.7 later');
+        service.logout();
+        await select();
+        dir.addFile('manifest.enc', new Uint8Array(300));
+
+        await open();
+        const m = await read();
+
+        expect(ids(m)).toContain('a');
+        const later = m.items.find((i) => i.id === 'later');
+        expect(later).toMatchObject({ mime: 'application/pdf', size: 14 });
+        expect(later.fileName).toMatch(/\.pdf$/);
+        // The real entry, should it turn up, wins every merge.
+        expect(later.updatedAt).toBe('1970-01-01T00:00:00.000Z');
+        // The damaged bytes are kept where a later heal finds them.
+        expect(await conflictCopies()).toHaveLength(1);
+        expect(service.recoveredIndex()).toEqual({ fromCopy: true, addedDocuments: 1 });
+      });
+
+      it('is rebuilt from the documents when there is no copy either', async () => {
+        await closedVault();
+        await dir.removeEntry('manifest.enc');
+        await dir.removeEntry(COPIES);
+        await open();
+        expect(ids(await read())).toEqual(['a']);
+        expect(await service.fileExists('manifest.enc')).toBe(true);
+      });
+
+      it('stays missing in a vault without documents or copies', async () => {
+        await createLockedVault();
+        await open();
+        await expect(read()).rejects.toMatchObject({ name: 'NotFoundError' });
+      });
+
+      it('is not replaced when none of the documents open', async () => {
+        await createLockedVault();
+        (await dir.getDirectoryHandle('docs')).addFile('x.enc', new Uint8Array(100));
+        dir.addFile('manifest.enc', new Uint8Array(300));
+        await open();
+        await expect(read()).rejects.toThrow();
+        expect(await conflictCopies()).toEqual([]);
+      });
+
+      it('is left alone once the session has read it: the app holds the newer one', async () => {
+        await closedVault();
+        await open();
+        await read();
+        dir.addFile('manifest.enc', new Uint8Array(300));
+        await expect(read()).rejects.toThrow();
+        await write(item('a'), item('b'));
+        expect(ids(await read())).toEqual(['a', 'b']);
+        expect(await conflictCopies()).toHaveLength(1);
+      });
+
+      it('keeps one copy per day, seven at most', async () => {
+        await closedVault();
+        const copies = await dir.getDirectoryHandle(COPIES);
+        for (let d = 10; d < 20; d++) copies.addFile(`manifest.enc.2026-01-${d}`, 'x');
+        await open();
+        await read();
+        await write(item('a'), item('b'));
+        const kept = (await names(copies)).filter((n) => n.startsWith('manifest.enc.'));
+        expect(kept).toHaveLength(7);
+        expect(kept).not.toContain('manifest.enc.2026-01-10');
+      });
+    });
+
+    describe('saving over a change from another device', () => {
+      it('keeps what the other device added', async () => {
+        await closedVault();
+        await open();
+        const mine = await read();
+        // Another device's save arrives through the sync folder.
+        const mineBytes = new Uint8Array(
+          (await (await (await dir.getFileHandle('manifest.enc')).getFile()).arrayBuffer()) as ArrayBuffer,
+        );
+        await write(item('a'), item('theirs'));
+        const theirs = new Uint8Array(
+          (await (await (await dir.getFileHandle('manifest.enc')).getFile()).arrayBuffer()) as ArrayBuffer,
+        );
+        dir.addFile('manifest.enc', mineBytes);
+        await write(...mine.items);
+        dir.addFile('manifest.enc', theirs);
+
+        await write(...mine.items, item('mine'));
+        expect(ids(await read())).toEqual(['a', 'gone', 'mine', 'theirs']);
+        // Still from the memory that never saw "theirs".
+        await write(...mine.items, item('mine'), item('mine2'));
+        expect(ids(await read())).toEqual(['a', 'gone', 'mine', 'mine2', 'theirs']);
+      });
+
+      it('refuses to save when the file cannot be looked at', async () => {
+        await closedVault();
+        await open();
+        await read();
+        const real = dir.getFileHandle.bind(dir);
+        const busy = new Error('EBUSY: resource busy or locked');
+        vi.spyOn(dir, 'getFileHandle').mockImplementation(async (name, options) => {
+          if (name === 'manifest.enc') throw busy;
+          return real(name, options);
+        });
+        await expect(write(item('b'))).rejects.toBe(busy);
+      });
+    });
+  });
+
   describe('vault.json integrity', () => {
     it('refuses a truncated vault.json instead of creating a new vault over it', async () => {
       await createLockedVault();
+      await dir.removeEntry('.lox-copies');
       const original = await fileText(dir, 'vault.json');
       const truncated = original.slice(0, 40);
       dir.addFile('vault.json', truncated);
@@ -727,6 +937,7 @@ describe('VaultService', () => {
       await createLockedVault();
       const genuine = await vaultJson(dir);
       const forged = JSON.stringify({ ...genuine, id: 'another-id' });
+      await dir.removeEntry('.lox-copies');
       dir.addFile('vault.json', forged);
 
       await expect(
@@ -734,6 +945,16 @@ describe('VaultService', () => {
       ).rejects.toBeInstanceOf(VaultTamperedError);
 
       expect(await fileText(dir, 'vault.json')).toBe(forged);
+    });
+
+    it('a forged vault id gives way to the genuine one in the copy', async () => {
+      await createLockedVault();
+      const genuine = await vaultJson(dir);
+      dir.addFile('vault.json', JSON.stringify({ ...genuine, id: 'another-id' }));
+
+      await unlockTwice();
+
+      expect(await vaultJson(dir)).toEqual(genuine);
     });
 
     it('repairs on a device without a pin when a file of the vault proves the id', async () => {
@@ -872,19 +1093,28 @@ describe('VaultService', () => {
       const { slotId, fingerprint } = await inviteThenLock('reader');
       const info = await vaultJson(dir);
       // A reader cannot re-sign: promoting itself leaves the old signature.
-      dir.addFile(
-        'vault.json',
-        JSON.stringify({ ...info, keys: info.keys.map((s) => (s.id === slotId ? { ...s, role: 'writer' } : s)) }),
-      );
-
-      await expect(
+      const promoted = JSON.stringify({
+        ...info,
+        keys: info.keys.map((s) => (s.id === slotId ? { ...s, role: 'writer' } : s)),
+      });
+      const unlock = () =>
         service.initializeVault({
           type: 'recipient',
           passphrase: RECIPIENT_PASSPHRASE,
           slotId,
           ownerKeyFingerprint: fingerprint,
-        }),
-      ).rejects.toBeInstanceOf(NoRecipientSlotError);
+        });
+
+      // With the copy at hand the reader gets in, as the reader it was signed as.
+      dir.addFile('vault.json', promoted);
+      await unlock();
+      expect(service.isReadOnly()).toBe(true);
+      service.logout();
+      await select();
+
+      await dir.removeEntry('.lox-copies');
+      dir.addFile('vault.json', promoted);
+      await expect(unlock()).rejects.toBeInstanceOf(NoRecipientSlotError);
     });
   });
 
@@ -1070,8 +1300,18 @@ describe('VaultService', () => {
         await unlock();
         expect(await read(fresh, 'd-new')).toBe('new');
 
-        // In its place: refused, and nothing is written.
+        // In its place, with an intact copy at hand: the copy's current key is used.
         await relock();
+        dir.addFile(
+          'vault.json',
+          JSON.stringify({ ...info, keys: info.keys.map((s) => (s.kind === 'passphrase' ? spliced : s)) }),
+        );
+        await unlock();
+        expect(await read(fresh, 'd-new')).toBe('new');
+
+        // In its place, and no copy: refused, and nothing is written.
+        await relock();
+        await dir.removeEntry('.lox-copies');
         const replaced = JSON.stringify({
           ...info,
           keys: info.keys.map((s) => (s.kind === 'passphrase' ? spliced : s)),

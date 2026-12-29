@@ -4,6 +4,27 @@ Versions follow [Semantic Versioning](https://semver.org).
 
 ## Unreleased
 
+- A vault keeps second copies of its key files in `.lox-copies/`: the current
+  `vault.json`, and `manifest.enc` for the last seven days it was saved on. A
+  lost or damaged file is restored from them when the vault is opened. Documents
+  that the restored index does not list are added to it under a made-up name;
+  `VaultService.recoveredIndex` says when that happened. `lox-decrypt.mjs` does
+  the same, and goes on with invalid signatures when run with `--damaged`.
+- Sync carries a deleted document over only when an index marks it as deleted.
+  Before, a document that went missing in the vault was deleted from the backup,
+  and one that went missing in the backup was removed from the vault. Now it is
+  put back. A mass deletion is held for the user only when it is a real one.
+- Sync no longer copies a damaged file, or an index that lost entries, over a good
+  copy in the backup. The vault gets the good copy. Where that is not possible or
+  the damage not certain, both sides stay as they are, and the file is reported in
+  the new `BackupResult.damaged` and `SyncReport.damaged`.
+- Sync uploads `vault.json` first and the indexes last, and stops when `vault.json`
+  does not arrive.
+- `writeEncrypted('manifest.enc', …)` keeps the entries a sync brought in since the
+  app last read the file. An entry goes away by being marked as deleted, never by
+  being left out.
+- Conflict repair no longer takes a file that is busy for a missing one, and never
+  leaves `vault.json` without an owner slot.
 - An index file (`manifest.enc`, `assets.enc`) that an interrupted save on a phone
   left missing is put back from the complete temporary file, as `vault.json`
   already was. Temporary files that a later save made outdated are removed.

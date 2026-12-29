@@ -30,6 +30,14 @@ import { ManifestMerger } from './backup/manifest-merger';
 import { REJECT_ALL, VaultFileVerifier } from './backup/vault-file-verifier';
 import { type SyncRunOptions } from './backup/backup.types';
 import { copyBackupIntoVault } from './backup/restore-copy';
+import {
+  holdsVaultData,
+  readVaultInfoCopy,
+  recoverManifest,
+  saveIndexCopy,
+  saveVaultInfoCopy,
+  setAside,
+} from './recovery/vault-copies';
 import { SyncConflictHealer } from './sync/sync-conflict-healer';
 import { isExternalSyncArtifact } from './sync/external-sync';
 import { pickableBackupDestinations, resolveBackupFolder } from './backup/backup-destination';
@@ -158,6 +166,21 @@ async function entryNames(dir: FileSystemDirectoryHandle): Promise<string[]> {
 /** True for the "no such file" error every handle implementation throws. */
 function isNotFoundError(e: unknown): boolean {
   return (e as { name?: unknown } | null)?.name === 'NotFoundError';
+}
+
+/** Whether a parsed `vault.json` is no JSON object at all, not just another format. */
+function isDamaged(info: unknown): boolean {
+  return !info || typeof info !== 'object';
+}
+
+/** The document index: the one file that is copied, merged on save and rebuilt when lost. */
+const DOCUMENT_INDEX = 'manifest.enc';
+
+/** The previous index is copied at most this often; a copy costs a write. */
+const INDEX_COPY_INTERVAL_MS = 10 * 60 * 1000;
+
+function sameBytes(a: Uint8Array | null, b: Uint8Array): boolean {
+  return !!a && a.byteLength === b.byteLength && a.every((v, i) => v === b[i]);
 }
 
 /**
@@ -378,6 +401,10 @@ export class VaultService {
     this.#role.set('owner');
     this.#activeSlotId.set(null);
     this.#keySlots.set([]);
+    this.#indexRead = false;
+    this.#indexCopiedAt = 0;
+    this.#indexSaved = null;
+    this.recoveredIndex.set(null);
     for (const provider of this.#storage.list()) provider.signOut?.();
   }
 
@@ -1223,7 +1250,17 @@ export class VaultService {
     const next = await mutate(base);
     await this.#writeJsonRaw(fh, next);
     this.#adoptVaultInfo(next);
+    await this.#copyVaultInfo(handle, next);
     return next;
+  }
+
+  /** Keeps the second copy of `vault.json` equal to `info`. A vault without it still works. */
+  async #copyVaultInfo(dir: FileSystemDirectoryHandle, info: VaultInfo): Promise<void> {
+    try {
+      await saveVaultInfoCopy(dir, info);
+    } catch (e) {
+      console.warn('[VaultService] Could not keep a copy of vault.json:', e);
+    }
   }
 
   /** Makes `info` (already checked) the open vault's state. */
@@ -1711,10 +1748,14 @@ export class VaultService {
     try {
       const fh = await handle.getFileHandle('vault.json', { create: false });
       const info: unknown = JSON.parse(await (await fh.getFile()).text());
-      return isVaultInfoShape(info) ? info : null;
-    } catch {
-      return null;
+      if (isVaultInfoShape(info)) return info;
+      if (!isDamaged(info)) return null;
+    } catch (e) {
+      if (!(e instanceof SyntaxError) && !isNotFoundError(e)) return null;
+      if (isNotFoundError(e) && !(await holdsVaultData(handle).catch(() => false))) return null;
     }
+    // Damaged or lost next to the vault's data: unlocking puts the copy back.
+    return readVaultInfoCopy(handle);
   }
 
   // ---------------------------------------------------------------------------
@@ -1751,9 +1792,43 @@ export class VaultService {
     const info = await this.#readVaultJsonStrict(vaultDir.handle);
 
     if (info) {
-      return this.#unlockExistingVault(vaultDir.handle, info, credentials);
+      try {
+        return await this.#unlockExistingVault(vaultDir.handle, info, credentials);
+      } catch (e) {
+        // Damage inside a key slot looks like a wrong passphrase. The copy is
+        // only tried when the signatures say the file is damaged: an intact
+        // one that refuses the passphrase is right about it.
+        const copy = await this.#copyForDamaged(vaultDir.handle, info);
+        if (!copy) throw e;
+        await this.#unlockExistingVault(vaultDir.handle, copy, credentials).catch(() => {
+          throw e;
+        });
+        await this.#replaceDamagedVaultJson(vaultDir.handle);
+      }
     } else {
       return this.#createNewVault(vaultDir.handle, credentials);
+    }
+  }
+
+  /** The intact copy of `vault.json` to use instead of `info`, or null when `info` is not damaged. */
+  async #copyForDamaged(dir: FileSystemDirectoryHandle, info: VaultInfo): Promise<VaultInfo | null> {
+    const isIntact = async (v: VaultInfo) => {
+      const checked = await checkVaultInfo(v, publicOf(v.ownerKey)).catch(() => null);
+      return checked?.keys.length === v.keys.length;
+    };
+    if (await isIntact(info)) return null;
+    const copy = await readVaultInfoCopy(dir);
+    return copy && (await isIntact(copy)) ? copy : null;
+  }
+
+  /** Sets a `vault.json` that did not open aside and writes the open vault's in its place. */
+  async #replaceDamagedVaultJson(dir: FileSystemDirectoryHandle): Promise<void> {
+    try {
+      const fh = await dir.getFileHandle('vault.json', { create: true });
+      await setAside(dir, 'vault.json', new Uint8Array(await (await fh.getFile()).arrayBuffer()));
+      await this.#writeJsonRaw(fh, this.#vault);
+    } catch (e) {
+      console.warn('[VaultService] Could not replace the damaged vault.json:', e);
     }
   }
 
@@ -1793,6 +1868,8 @@ export class VaultService {
           console.warn('[VaultService] Could not write the repaired vault.json:', e),
         );
       }
+
+      if (this.#vault) await this.#copyVaultInfo(handle, this.#vault);
 
       await this.#handleCloudTokenActivation(handle);
       await this.#ensureIdbEntry();
@@ -2118,6 +2195,7 @@ export class VaultService {
       await this.#ensureIdbEntry();
       if (this.#init.length) await Promise.all(this.#init.map((s) => s()));
       await this.#initializeBackupsIfConfigured();
+      await this.#copyVaultInfo(handle, created);
       this.#pendingVaultName = '';
       this.#pendingVaultType = 'dox';
     } catch (e) {
@@ -2648,17 +2726,41 @@ export class VaultService {
       const fh = await dir.getFileHandle('vault.json', { create: false });
       text = await (await fh.getFile()).text();
     } catch (e) {
-      if (isNotFoundError(e)) return this.#recoverVaultJsonFromTemp(dir);
-      throw e;
+      if (!isNotFoundError(e)) throw e;
+      const recovered = await this.#recoverVaultJsonFromTemp(dir);
+      // An emptied folder is no vault, whatever the copies say: only data that
+      // nothing else opens brings the old vault.json back.
+      if (recovered || !(await holdsVaultData(dir))) return recovered;
+      return this.#restoreVaultJsonCopy(dir, null);
     }
     let info: unknown;
     try {
       info = JSON.parse(text);
     } catch {
-      throw new VaultCorruptError('vault.json is not valid JSON');
+      // Handled below, like JSON that is not a vault.json.
     }
-    if (info === null) throw new VaultCorruptError('vault.json is not an object');
-    return info;
+    if (!isDamaged(info)) return info;
+    const copy = await this.#restoreVaultJsonCopy(dir, new TextEncoder().encode(text));
+    if (copy) return copy;
+    throw new VaultCorruptError(
+      info === undefined ? 'vault.json is not valid JSON' : 'vault.json is not an object',
+    );
+  }
+
+  /**
+   * Puts the copy of `vault.json` back in its place, keeping the damaged file,
+   * if any, under a conflict name. Null when there is no copy.
+   */
+  async #restoreVaultJsonCopy(
+    dir: FileSystemDirectoryHandle,
+    damaged: Uint8Array<ArrayBuffer> | null,
+  ): Promise<VaultInfo | null> {
+    const copy = await readVaultInfoCopy(dir);
+    if (!copy) return null;
+    console.warn('[VaultService] vault.json was lost or damaged; restored it from the copy.');
+    if (damaged?.byteLength) await setAside(dir, 'vault.json', damaged);
+    await this.#writeJsonRaw(await dir.getFileHandle('vault.json', { create: true }), copy);
+    return copy;
   }
 
   /**
@@ -2749,13 +2851,15 @@ export class VaultService {
       return true;
     } catch (e) {
       if (!isNotFoundError(e)) throw e;
-      return (await this.#recoverFromTemp(file)) !== null;
+      if (await this.#recoverFromTemp(file)) return true;
+      return (await this.#recoverIndex(file, null)) !== null;
     }
   }
 
   /**
    * Reads a JSON file from the vault, decrypts and decompresses it, and returns the parsed object.
-   * Throws a `NotFoundError` when there is no such file.
+   * Throws a `NotFoundError` when there is no such file. A `manifest.enc` that is
+   * missing or damaged is recovered when the vault is opened (see {@link recoveredIndex}).
    * @param file - File name relative to the vault root.
    */
   async readEncrypted<T>(file: string): Promise<T> {
@@ -2765,10 +2869,115 @@ export class VaultService {
       data = await (await encHandle.getFile()).arrayBuffer();
     } catch (e) {
       const recovered = isNotFoundError(e) ? await this.#recoverFromTemp(file) : null;
-      if (!recovered) throw e;
+      if (!recovered) {
+        const rebuilt = isNotFoundError(e) ? await this.#recoverIndex(file, null) : null;
+        if (rebuilt) return rebuilt as T;
+        throw e;
+      }
       data = recovered;
     }
-    return this.#requireCipher().openJson<T>(purposeOfFile(file), file, data);
+    let value: T;
+    try {
+      value = await this.#requireCipher().openJson<T>(purposeOfFile(file), file, data);
+    } catch (e) {
+      const rebuilt = await this.#recoverIndex(file, new Uint8Array(data));
+      if (rebuilt) return rebuilt as T;
+      throw e;
+    }
+    if (file === DOCUMENT_INDEX) {
+      this.#indexRead = true;
+      if (!this.isReadOnly()) await this.#copyIndex(new Uint8Array(data));
+    }
+    return value;
+  }
+
+  /** Whether this session has read the document index: from then on the app holds it. */
+  #indexRead = false;
+  /** When this session last copied the document index. */
+  #indexCopiedAt = 0;
+  /** The document index as this session last saved it, while it is all the app's own. */
+  #indexSaved: Uint8Array<ArrayBuffer> | null = null;
+
+  /**
+   * Set when the document index was lost or damaged and had to be put together
+   * again while opening the vault: whether an earlier copy of it was there, and
+   * how many documents were found that it did not list. Those have made-up names.
+   */
+  readonly recoveredIndex = signal<{ fromCopy: boolean; addedDocuments: number } | null>(null);
+
+  /**
+   * Replaces a missing (`damaged` null) or damaged `manifest.enc` with the
+   * newest copy and the documents it does not list, and returns it. Null when
+   * nothing can be recovered.
+   *
+   * Only before the first read of a session. After that the app has the index in
+   * memory, which is newer than any copy, and its next save puts it back.
+   */
+  async #recoverIndex(file: string, damaged: Uint8Array<ArrayBuffer> | null): Promise<unknown> {
+    const dir = this.vault()?.dir?.handle;
+    const cipher = this.#cipher;
+    if (file !== DOCUMENT_INDEX || this.#indexRead || !dir || !cipher) return null;
+    const recovered = await recoverManifest(dir, cipher);
+    if (!recovered) return null;
+    const { manifest, fromCopy, addedDocuments } = recovered;
+    console.warn('[VaultService] manifest.enc was lost or damaged and has been recovered:', {
+      fromCopy,
+      addedDocuments,
+    });
+    if (!this.isReadOnly()) {
+      if (damaged?.byteLength) await setAside(dir, file, damaged);
+      const sealed = await cipher.sealJson(purposeOfFile(file), file, manifest);
+      const target = await dir.getFileHandle(file, { create: true });
+      await this.#writeBytesRaw(target, new Uint8Array(sealed));
+    }
+    this.#indexRead = true;
+    this.recoveredIndex.set({ fromCopy, addedDocuments });
+    return manifest;
+  }
+
+  /** Keeps `data`, a sound document index, as today's copy. Best effort, and not on every save. */
+  async #copyIndex(data: Uint8Array<ArrayBuffer>): Promise<void> {
+    if (Date.now() - this.#indexCopiedAt < INDEX_COPY_INTERVAL_MS) return;
+    try {
+      await saveIndexCopy(this.vault()!.dir!.handle, DOCUMENT_INDEX, data);
+      this.#indexCopiedAt = Date.now();
+    } catch (e) {
+      console.warn('[VaultService] Could not keep a copy of manifest.enc:', e);
+    }
+  }
+
+  /**
+   * What to write for a save of the document index: `mine`, plus the entries the
+   * file on disk has and `mine` lacks. A sync, or another program that syncs the
+   * folder, may have brought them since the app last read it.
+   */
+  async #withEntriesOnDisk(
+    dir: FileSystemDirectoryHandle,
+    cipher: VaultCipher,
+    mine: ArrayBuffer,
+  ): Promise<ArrayBuffer> {
+    let onDisk: Uint8Array<ArrayBuffer>;
+    try {
+      const fh = await dir.getFileHandle(DOCUMENT_INDEX, { create: false });
+      onDisk = new Uint8Array(await (await fh.getFile()).arrayBuffer());
+    } catch (e) {
+      if (isNotFoundError(e)) return mine;
+      throw e;
+    }
+    if (sameBytes(this.#indexSaved, onDisk)) {
+      await this.#copyIndex(onDisk);
+      return mine;
+    }
+    let merged: ArrayBuffer;
+    try {
+      merged = await new ManifestMerger(cipher, this.#ownerKey).mergeSave(DOCUMENT_INDEX, mine, onDisk.buffer);
+    } catch (e) {
+      console.warn('[VaultService] manifest.enc on disk does not open; set aside and replaced:', e);
+      if (onDisk.byteLength) await setAside(dir, DOCUMENT_INDEX, onDisk);
+      return mine;
+    }
+    await this.#copyIndex(onDisk);
+    return merged;
   }
 
   /** The temporaries native writes of `file` left in `dir`; see `capacitor-fs.ts`. */
@@ -2839,6 +3048,9 @@ export class VaultService {
 
   /**
    * Compresses, encrypts and writes a JSON-serializable object to a file in the vault.
+   *
+   * A `manifest.enc` on disk that holds entries `data` lacks is merged, not
+   * replaced: an entry is removed by marking it as deleted, never by leaving it out.
    * @param file - File name relative to the vault root.
    * @param data - The object to serialize, encrypt, and persist.
    */
@@ -2846,9 +3058,17 @@ export class VaultService {
     this.#assertWritable();
     this.#writesInFlight++;
     try {
-      const enc = await this.#requireCipher().sealJson(purposeOfFile(file), file, data);
-      const encHandle = await this.vault()!.dir!.handle.getFileHandle(file, { create: true });
+      const cipher = this.#requireCipher();
+      const dir = this.vault()!.dir!.handle;
+      const mine = await cipher.sealJson(purposeOfFile(file), file, data);
+      const isIndex = file === DOCUMENT_INDEX;
+      const enc = isIndex ? await this.#withEntriesOnDisk(dir, cipher, mine) : mine;
+      const encHandle = await dir.getFileHandle(file, { create: true });
       await this.#writeBytesRaw(encHandle, new Uint8Array(enc));
+      if (isIndex) {
+        this.#indexRead = true;
+        this.#indexSaved = enc === mine ? new Uint8Array(mine) : null;
+      }
       await this.#removeStaleTemps(file);
     } finally {
       this.#writesInFlight--;

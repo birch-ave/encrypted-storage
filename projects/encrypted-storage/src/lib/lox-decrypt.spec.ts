@@ -127,9 +127,12 @@ describe('lox-decrypt.mjs on vaults written by VaultService', () => {
   const vaultDir = () => join(tmp, 'vault');
   const outDir = () => join(tmp, 'out');
 
-  function run(passphrase = PASSPHRASE): Promise<{ code: number | null; output: string }> {
+  function run(
+    passphrase = PASSPHRASE,
+    ...flags: string[]
+  ): Promise<{ code: number | null; output: string }> {
     return new Promise((done, fail) => {
-      const child = spawn('node', [SCRIPT, vaultDir(), outDir()], {
+      const child = spawn('node', [SCRIPT, ...flags, vaultDir(), outDir()], {
         env: { ...process.env, LOX_PASSPHRASE: passphrase },
       });
       let output = '';
@@ -231,10 +234,71 @@ describe('lox-decrypt.mjs on vaults written by VaultService', () => {
     });
   });
 
+  describe('a damaged or incomplete vault', () => {
+    const dropCopies = () => rm(join(vaultDir(), '.lox-copies'), { recursive: true });
+
+    beforeEach(async () => {
+      await addDocument('a.txt', 'a');
+      await addDocument('b.txt', 'b');
+      await copyToDisk(dir, vaultDir());
+    });
+
+    it.each<[string, () => Promise<unknown>]>([
+      ['missing', () => rm(join(vaultDir(), 'vault.json'))],
+      ['cut short', () => writeFile(join(vaultDir(), 'vault.json'), '{"version":4,')],
+      ['altered', () => editVaultJson((v) => (v.name = 'Other'))],
+    ])('uses the copy when vault.json is %s', async (_, damage) => {
+      await damage();
+      const { code, output } = await run();
+      expect(output).toContain('Using the copy in .lox-copies');
+      expect(code).toBe(0);
+      expect(await recovered()).toEqual({ 'a.txt': 'a', 'b.txt': 'b' });
+    });
+
+    it('goes on with an altered vault.json only when told to', async () => {
+      await dropCopies();
+      await editVaultJson((v) => (v.name = 'Other'));
+      const { output } = await run();
+      expect(output).toContain('Nothing was decrypted');
+      expect(output).toContain('--damaged');
+      expect(await recovered()).toEqual({});
+
+      expect((await run(PASSPHRASE, '--damaged')).code).toBe(0);
+      expect(await recovered()).toEqual({ 'a.txt': 'a', 'b.txt': 'b' });
+    });
+
+    it('uses the newest copy of a damaged index, and recovers what that does not list', async () => {
+      await writeFile(join(vaultDir(), 'manifest.enc'), new Uint8Array(200));
+      const { code, output } = await run();
+      expect(output).toMatch(/Using the copy manifest\.enc\.\d{4}-\d\d-\d\d/);
+      expect(code).toBe(0);
+      expect(await recovered()).toEqual({ 'a.txt': 'a', [`Not in the index/${items[1].id}.bin`]: 'b' });
+    });
+
+    it('recovers every document without any index', async () => {
+      await dropCopies();
+      await rm(join(vaultDir(), 'manifest.enc'));
+      const { code, output } = await run();
+      expect(output).toContain('Every document that is there will be written without its name');
+      expect(code).toBe(0);
+      expect(Object.values(await recovered()).sort()).toEqual(['a', 'b']);
+    });
+
+    it('does not bring back a deleted document whose file is still there', async () => {
+      items[0].deletedAt = new Date().toISOString();
+      await writeManifest();
+      await rm(vaultDir(), { recursive: true });
+      await copyToDisk(dir, vaultDir());
+      expect((await run()).code).toBe(0);
+      expect(await recovered()).toEqual({ 'b.txt': 'b' });
+    });
+  });
+
   describe('signatures', () => {
     beforeEach(async () => {
       await addDocument('a.txt', 'a');
       await rotateKey();
+      await dir.removeEntry('.lox-copies');
       await copyToDisk(dir, vaultDir());
     });
 

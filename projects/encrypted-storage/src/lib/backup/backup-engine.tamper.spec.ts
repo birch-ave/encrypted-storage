@@ -301,10 +301,24 @@ describe('BackupEngine against a hostile backup', () => {
   });
 
   describe('deletions', () => {
+    /** Another device deleted these: their files are gone, and the backup's index says so. */
+    async function deleteInBackup(...ids: string[]): Promise<void> {
+      const data = bytes((await readBytes(backup, 'manifest.enc')).buffer);
+      const m = await cipher.openJson('manifest', 'manifest.enc', data);
+      const at = '2030-01-01T00:00:00.000Z';
+      backup.addFile(
+        'manifest.enc',
+        await encManifest(
+          m.items.map((i: { id: string }) => (ids.includes(i.id) ? { ...i, updatedAt: at, deletedAt: at } : i)),
+        ),
+      );
+      for (const id of ids) await (await docs(backup)).removeEntry(`${id}.enc`);
+    }
+
     it('moves a file the backup deleted into the trash instead of deleting it', async () => {
       await syncedVault(4);
       const d1 = await readBytes(await docs(primary), 'd1.enc');
-      await (await docs(backup)).removeEntry('d1.enc');
+      await deleteInBackup('d1');
 
       const result = await sync();
 
@@ -345,7 +359,7 @@ describe('BackupEngine against a hostile backup', () => {
 
     it('never backs up the trash', async () => {
       await syncedVault(4);
-      await (await docs(backup)).removeEntry('d1.enc');
+      await deleteInBackup('d1');
       await sync();
 
       await sync();
@@ -366,54 +380,69 @@ describe('BackupEngine against a hostile backup', () => {
     });
 
     describe('a mass deletion in the backup', () => {
-      async function emptiedBackup(): Promise<void> {
+      const IDS = Array.from({ length: 12 }, (_, i) => `d${i}`);
+
+      async function allDeleted(): Promise<void> {
+        await syncedVault(12);
+        await deleteInBackup(...IDS);
+      }
+
+      it('nobody asked for is undone: the backup gets the files back', async () => {
         await syncedVault(12);
         // Everything but vault.json: the folder still looks like the vault.
         await backup.removeEntry('docs');
         await backup.removeEntry('manifest.enc');
-      }
+
+        const result = await sync();
+
+        expect(result.held).toEqual([]);
+        expect(result.trashed).toEqual([]);
+        expect(result.pushed.length).toBe(13);
+        expect((await docs(backup)).hasFile('d11.enc')).toBe(true);
+        expect(await readManifest(backup)).toHaveLength(12);
+      });
 
       it('is held for the user, and the vault keeps everything', async () => {
-        await emptiedBackup();
+        await allDeleted();
         const stampBefore = (manifest.lastSyncedAt = 'before');
 
         const result = await sync();
 
-        expect(result.held.length).toBe(13);
+        expect(result.held.length).toBe(12);
         expect(result.trashed).toEqual([]);
         expect(await readManifest(primary)).toHaveLength(12);
         expect((await docs(primary)).hasFile('d11.enc')).toBe(true);
         expect(manifest.lastSyncedAt).toBe(stampBefore);
         // Asked again on the next run, not forgotten.
-        expect((await sync()).held.length).toBe(13);
+        expect((await sync()).held.length).toBe(12);
       });
 
       it('"keep" puts the vault\'s files back into the backup', async () => {
-        await emptiedBackup();
+        await allDeleted();
 
         const result = await sync('keep');
 
         expect(result.held).toEqual([]);
-        expect(result.pushed.length).toBe(13);
+        expect(result.pushed.length).toBe(12);
         expect((await docs(backup)).hasFile('d11.enc')).toBe(true);
         expect([...(await sync()).pushed, ...(await sync()).pulled]).toEqual([]);
       });
 
       it('"apply" carries the deletions over, into the trash', async () => {
-        await emptiedBackup();
+        await allDeleted();
 
         const result = await sync('apply');
 
-        expect(result.trashed.length).toBe(13);
-        expect(primary.hasFile('manifest.enc')).toBe(false);
+        expect(result.trashed.length).toBe(12);
+        expect((await docs(primary)).hasFile('d11.enc')).toBe(false);
         expect(await trashed()).toContain('docs/d11.enc');
-        expect(await trashed()).toContain('manifest.enc');
+        // The index itself is never deleted, only merged.
+        expect(await readManifest(primary)).toEqual(IDS.map((id) => `-${id}`).sort());
       });
 
       it('counts half the vault as a mass deletion too', async () => {
         await syncedVault(2); // vault.json, manifest.enc, two documents
-        await (await docs(backup)).removeEntry('d0.enc');
-        await (await docs(backup)).removeEntry('d1.enc');
+        await deleteInBackup('d0', 'd1');
 
         const result = await sync();
 

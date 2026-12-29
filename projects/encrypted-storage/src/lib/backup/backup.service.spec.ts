@@ -817,7 +817,7 @@ describe('BackupService', () => {
           conflicts: [],
           errors: [],
           trashed: [],
-          rejected: [],
+          rejected: [], damaged: [],
           held: [],
         };
       });
@@ -916,7 +916,7 @@ describe('BackupService', () => {
 
       await service.runBackup();
 
-      expect(service.syncReports()['fake']).toEqual({ trashed: 0, rejected: [], held: 12 });
+      expect(service.syncReports()['fake']).toEqual({ trashed: 0, rejected: [], damaged: [], held: 12 });
       expect(service.needsAttention()).toBe(true);
       expect(service.providerStates()[0]).toMatchObject({ status: 'idle', lastSynced });
       expect((await primary.getDirectoryHandle('docs')).hasFile('d0.enc')).toBe(true);
@@ -940,7 +940,7 @@ describe('BackupService', () => {
       const changed = await service.resolveHeldDeletions('fake', 'apply');
 
       expect(changed).toBe(true);
-      expect(service.syncReports()['fake']).toEqual({ trashed: 12, rejected: [], held: 0 });
+      expect(service.syncReports()['fake']).toEqual({ trashed: 12, rejected: [], damaged: [], held: 0 });
       expect(service.needsAttention()).toBe(false);
       expect((await primary.getDirectoryHandle('docs')).hasFile('d0.enc')).toBe(false);
     });

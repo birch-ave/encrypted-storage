@@ -119,6 +119,7 @@ export {
   NativeWritableStream,
 } from './lib/storage/providers/native/native-fs-handle';
 export type { NativeFs, NativeDirEntry } from './lib/storage/providers/native/native-fs';
+export { VAULT_COPIES_DIR } from './lib/recovery/vault-copies';
 export { createCapacitorFs } from './lib/storage/providers/native/capacitor-fs';
 export type { AtomicReplace, CapacitorFilesystemPlugin } from './lib/storage/providers/native/capacitor-fs';
 export { electronFs, isElectronFsAvailable } from './lib/storage/providers/native/electron-fs';

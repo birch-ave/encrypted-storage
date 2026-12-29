@@ -104,6 +104,25 @@ describe('SyncConflictHealer', () => {
     expect(dir.hasFile('manifest.sync-conflict-20260902-101500-ABCDEFG.enc')).toBe(false);
   });
 
+  it('should leave everything alone when the original cannot be read right now', async () => {
+    const copy = 'manifest.sync-conflict-20260902-101500-ABCDEFG.enc';
+    await writeEncrypted('manifest.enc', { version: 2, items: [{ id: 'a' }], collections: [] });
+    await writeEncrypted(copy, { version: 2, items: [{ id: 'b' }], collections: [] });
+    const real = dir.getFileHandle.bind(dir);
+    const spy = vi.spyOn(dir, 'getFileHandle').mockImplementation(async (name, options) => {
+      if (name === 'manifest.enc' && !options?.create) throw new Error('EBUSY: resource busy or locked');
+      return real(name, options);
+    });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    const result = await healer().heal();
+    spy.mockRestore();
+
+    expect(result.unreconciled).toEqual([copy]);
+    expect(dir.hasFile(copy)).toBe(true);
+    expect((await readEncrypted('manifest.enc')).items.map((i: any) => i.id)).toEqual(['a']);
+  });
+
   it('should keep a deletion deleted rather than resurrect it', async () => {
     await writeEncrypted('manifest.enc', {
       version: 2,

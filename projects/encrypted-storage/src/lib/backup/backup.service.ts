@@ -89,6 +89,8 @@ export interface SyncReport {
   trashed: number;
   /** Backup copies that failed verification and were not applied. */
   rejected: string[];
+  /** Files missing or damaged in the vault that the backup could not repair; its copies were kept. */
+  damaged: string[];
   /** Deletions in the backup held back for the user (`resolveHeldDeletions`). */
   held: number;
 }
@@ -169,13 +171,13 @@ export class BackupService {
   #reports = signal<Record<string, SyncReport>>({});
   /**
    * The last run's report per provider, keyed by provider type. Only
-   * destinations whose last run trashed, rejected or held something appear.
+   * destinations whose last run trashed, rejected or held something, or found damage, appear.
    */
   syncReports: Signal<Record<string, SyncReport>> = this.#reports.asReadonly();
 
   /** True when some destination's last run left a decision or a rejected file. */
   needsAttention: Signal<boolean> = computed(() =>
-    Object.values(this.#reports()).some(r => r.held > 0 || r.rejected.length > 0),
+    Object.values(this.#reports()).some(r => r.held > 0 || r.rejected.length > 0 || r.damaged.length > 0),
   );
 
   /**
@@ -538,20 +540,21 @@ export class BackupService {
         );
       }
 
-      const { trashed, rejected, held } = result;
-      if (trashed.length || rejected.length || held.length) {
-        console.warn(`[BackupService] "${entry.providerType}":`, { trashed, rejected, held });
+      const { trashed, rejected, held, damaged } = result;
+      const report = !!(trashed.length || rejected.length || held.length || damaged.length);
+      if (report) {
+        console.warn(`[BackupService] "${entry.providerType}":`, { trashed, rejected, held, damaged });
       }
       this.#setReport(
         entry.providerType,
-        trashed.length || rejected.length || held.length
-          ? { trashed: trashed.length, rejected: [...rejected], held: held.length }
+        report
+          ? { trashed: trashed.length, rejected: [...rejected], damaged: [...damaged], held: held.length }
           : null,
       );
 
       if (result.errors.length) {
         this.#updateEntry(entry.providerType, { status: 'error', progress: null });
-      } else if (rejected.length || held.length) {
+      } else if (rejected.length || held.length || damaged.length) {
         // Not a failure, but not in sync either: the report says why, and the
         // last good time stays what it was.
         this.#updateEntry(entry.providerType, { status: 'idle', progress: null });

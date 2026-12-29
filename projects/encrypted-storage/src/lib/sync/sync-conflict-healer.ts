@@ -124,8 +124,11 @@ export class SyncConflictHealer {
   async #readIfPresent(dir: FileSystemDirectoryHandle, name: string): Promise<ArrayBuffer | null> {
     try {
       return await this.#read(dir, name);
-    } catch {
-      return null;
+    } catch (e) {
+      // Only a file that is not there may be replaced by its conflict copy. One
+      // that is busy right now is the better half of the merge.
+      if ((e as { name?: unknown } | null)?.name === 'NotFoundError') return null;
+      throw e;
     }
   }
 

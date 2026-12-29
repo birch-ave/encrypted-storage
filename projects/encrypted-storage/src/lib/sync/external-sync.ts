@@ -94,4 +94,6 @@ export const RECOMMENDED_STIGNORE = [
   '*.tmp-*',
   '// What a backup run removed or replaced on this device, kept here for 30 days.',
   '.lox-trash',
+  '// Second copies of the key files; each device keeps its own.',
+  '.lox-copies',
 ].join('\n');

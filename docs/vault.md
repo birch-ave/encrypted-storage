@@ -233,7 +233,14 @@ vault, purpose and identity.
   <name>.enc          other app files          (purpose file)
   docs/<id>.enc       one file per document    (purpose doc)
   .lox-trash/         local trash of the sync engine; never backed up
+  .lox-copies/        second copies of the key files; never backed up
+    vault.json                    the same as <vault>/vault.json
+    manifest.enc.<YYYY-MM-DD>     an earlier manifest.enc, one per day, seven at most
 ```
+
+The files in `.lox-copies/` are byte for byte what the vault held: a copy of the
+index still has `manifest.enc` as its identity in the AAD. See
+[Damaged files](#damaged-files).
 
 What `manifest.enc` and `assets.enc` contain is up to the app; to the library
 they are encrypted, gzip-compressed UTF-8 JSON (see
@@ -521,6 +528,20 @@ Derive the subkey of the file's purpose from the current DEK, check the 5-byte
 header, and decrypt with the AAD above. On a GCM failure try the same purpose's
 subkey of each retired DEK, newest first. If none opens the file, it is
 corrupt, has been moved, or belongs to another vault.
+
+### Damaged files
+
+- **`vault.json`** that is missing, is not JSON or does not open and has an invalid
+  signature is replaced by `.lox-copies/vault.json`, if that one's signatures are
+  valid. There is one copy only, and it follows every change: an older one would
+  still open with a replaced passphrase.
+- **`manifest.enc`** that is missing or does not open is replaced by the newest copy
+  that does. Every document in `docs/` that this copy does not list, not even as
+  deleted, gets an entry with a made-up name and an `updatedAt` of 1970, so the
+  real entry wins should it turn up.
+- The damaged file is kept as `<name>.sync-conflict-<date>-<time>-LOX.<ext>` and
+  merged back if it ever opens: it can also be another device's version whose key
+  has not arrived yet.
 
 ### Creating a vault
 

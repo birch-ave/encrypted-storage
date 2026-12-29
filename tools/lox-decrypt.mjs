@@ -15,8 +15,14 @@
  * scripts, LOX_PASSPHRASE or one line on stdin works too. It reads the vault
  * and nothing else, sends nothing anywhere, and writes only into the output folder.
  *
+ * A damaged vault: when vault.json or manifest.enc is missing or damaged, it uses
+ * the copies LOX keeps in .lox-copies. A document no index lists is written to
+ * "Not in the index", named by its id.
+ *
  * It refuses to go on, and decrypts nothing, when any signature in vault.json is
- * invalid. The exit code is 0 only when every document was decrypted and checked.
+ * invalid and there is no intact copy. With --damaged it goes on all the same:
+ * for your own vault, when nothing else is left. The exit code is 0 only when every
+ * document was decrypted and checked.
  */
 
 import { argon2id } from 'hash-wasm';
@@ -173,6 +179,86 @@ function checkVaultShape(v) {
   if (!ok) throw new Error('vault.json is damaged: a field is missing or malformed');
 }
 
+/** Where LOX keeps second copies: vault.json, and manifest.enc.<YYYY-MM-DD>, one per day. */
+const COPIES = '.lox-copies';
+
+/** A copy of vault.json, parsed and checked: its signatures too, so `invalid` counts the bad ones. */
+async function readVaultInfo(...path) {
+  const vault = JSON.parse(text(await readVaultFile(...path)));
+  checkVaultShape(vault);
+  const metaOk = await verifySig(vault.ownerKey, metaSignable(vault), vault.metaSig);
+  const slotsOk = await Promise.all(vault.keys.map((s) => verifySig(vault.ownerKey, slotSignable(vault, s), s.sig)));
+  return { vault, metaOk, slotsOk, invalid: [metaOk, ...slotsOk].filter((ok) => !ok).length };
+}
+
+/** vault.json, or the intact copy of it when it is missing or damaged. */
+async function findVaultInfo(vaultDir) {
+  let found = null;
+  let problem = null;
+  try {
+    found = await readVaultInfo(vaultDir, 'vault.json');
+    if (!found.invalid) return found;
+    problem = `${found.invalid} invalid signature(s)`;
+  } catch (e) {
+    problem = e.message;
+  }
+  const copy = await readVaultInfo(vaultDir, COPIES, 'vault.json').catch(() => null);
+  if (copy && !copy.invalid) {
+    console.log(`vault.json cannot be used: ${shown(problem)}. Using the copy in ${COPIES}.`);
+    return copy;
+  }
+  if (!found) throw new Error(problem);
+  return found;
+}
+
+const list = (...path) => readdir(join(...path)).catch(() => []);
+
+/**
+ * The document index: manifest.enc, or the newest copy that opens, or an empty one
+ * when there is neither but documents are. Throws when there is nothing to go by.
+ */
+async function findManifest(vaultDir, deks, vaultId) {
+  const open = async (...path) => {
+    const plain = await openFile(deks, vaultId, 'manifest', 'manifest.enc', await readVaultFile(vaultDir, ...path));
+    const manifest = JSON.parse(text(await gunzipIfNeeded(plain)));
+    manifestLists(manifest);
+    return manifest;
+  };
+  let problem;
+  try {
+    return await open('manifest.enc');
+  } catch (e) {
+    problem = e;
+  }
+  const copies = (await list(vaultDir, COPIES)).filter((n) => /^manifest\.enc\.\d{4}-\d{2}-\d{2}$/.test(n));
+  for (const name of copies.sort().reverse()) {
+    const manifest = await open(COPIES, name).catch(() => null);
+    if (!manifest) continue;
+    console.log(`manifest.enc cannot be used: ${shown(problem.message)}. Using the copy ${name}.`);
+    return manifest;
+  }
+  if (!(await list(vaultDir, 'docs')).some((n) => n.endsWith('.enc'))) throw problem;
+  console.log(`manifest.enc cannot be used: ${shown(problem.message)}, and there is no copy of it.`);
+  console.log('Every document that is there will be written without its name.');
+  return { items: [], collections: [] };
+}
+
+/** A file extension for a document whose index entry is lost, from its first bytes. */
+function extensionOf(bytes) {
+  const ascii = (from, to) => Buffer.from(bytes.subarray(from, to)).toString('latin1');
+  if (ascii(0, 5) === '%PDF-') return 'pdf';
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) return 'jpg';
+  if (ascii(1, 4) === 'PNG') return 'png';
+  if (ascii(0, 4) === 'GIF8') return 'gif';
+  if (ascii(0, 4) === 'RIFF' && ascii(8, 12) === 'WEBP') return 'webp';
+  if (ascii(4, 8) === 'ftyp' && /^(hei|hev|mif1)/.test(ascii(8, 12))) return 'heic';
+  if (ascii(0, 2) === 'PK') {
+    const all = Buffer.from(bytes).toString('latin1');
+    return all.includes('word/document') ? 'docx' : all.includes('xl/workbook') ? 'xlsx' : 'zip';
+  }
+  return 'bin';
+}
+
 /** The lists of the index. Their entries are checked one by one, so a bad one does not cost the rest. */
 function manifestLists(m) {
   const lists = isObject(m) ? [m.items ?? [], m.collections ?? []] : [];
@@ -325,15 +411,16 @@ function askPassphrase() {
 }
 
 async function main() {
-  const [vaultDir, outDir] = process.argv.slice(2);
+  const args = process.argv.slice(2);
+  const goOn = args.includes('--damaged');
+  const [vaultDir, outDir] = args.filter((a) => a !== '--damaged');
   if (!vaultDir) {
-    console.log('usage: node lox-decrypt.mjs <vault-or-backup-folder> [empty-output-folder]');
+    console.log('usage: node lox-decrypt.mjs [--damaged] <vault-or-backup-folder> [empty-output-folder]');
     process.exit(2);
   }
 
   // 1. vault.json is plaintext. Nothing in it is trusted until checked.
-  const vault = JSON.parse(text(await readVaultFile(vaultDir, 'vault.json')));
-  checkVaultShape(vault);
+  const { vault, metaOk, slotsOk, invalid } = await findVaultInfo(vaultDir);
   const live = vault.keys.filter(isLive);
   console.log(`Vault "${shown(vault.name)}"  id ${vault.id}  format 4`);
   console.log(
@@ -346,22 +433,20 @@ async function main() {
   // 2. Every signature must verify, or nothing goes further: no passphrase is
   //    asked for, and no slot's Argon2 is run. That the key they verify under is
   //    really the owner's is only known in step 4.
-  const metaOk = await verifySig(vault.ownerKey, metaSignable(vault), vault.metaSig);
   console.log(`Signatures under owner key ${await fingerprint(vault.ownerKey)}:`);
   console.log(`  name, key id, owner key, retired keys: ${metaOk ? 'valid' : 'INVALID'}`);
-  let invalid = metaOk ? 0 : 1;
-  for (const slot of vault.keys) {
-    const ok = await verifySig(vault.ownerKey, slotSignable(vault, slot), slot.sig);
-    if (!ok) invalid++;
+  for (const [i, slot] of vault.keys.entries()) {
+    const ok = slotsOk[i];
     const what = slot.revokedAt ? 'revoked' : slot.kind === 'passphrase' ? 'owner' : `recipient, ${shown(slot.role)}`;
     console.log(`  slot ${slot.id} (${what}${slot.label ? `, "${shown(slot.label)}"` : ''}): ${ok ? 'valid' : 'INVALID'}`);
   }
-  if (invalid) {
+  if (invalid && !goOn) {
     throw new Error(
       `${invalid} invalid signature(s): vault.json was altered or damaged. Nothing was decrypted. ` +
-        'Try another copy of the vault, such as an older backup.',
+        'Try another copy of the vault, such as an older backup. If there is none, --damaged goes on anyway.',
     );
   }
+  if (invalid) console.log('Going on with a damaged vault.json, as asked. What opens is still your data: AES-GCM checks it.');
 
   // 3. Open an owner slot with the passphrase.
   const passphrase = await askPassphrase();
@@ -373,19 +458,20 @@ async function main() {
   console.log(`Opened owner slot ${opened.slot.id} (Argon2id ${opened.slot.memoryKiB / 1024} MiB, ${opened.slot.passes} passes)`);
 
   // 4. The owner key comes from inside the slot, not from the file. Check the file against it.
-  if (!(await signingKeyMatches(opened.signingKey, vault.ownerKey))) {
+  if (await signingKeyMatches(opened.signingKey, vault.ownerKey).catch(() => false)) {
+    console.log(`Owner key ${await fingerprint(vault.ownerKey)}: matches the private key inside your slot`);
+  } else if (goOn) {
+    console.log('The owner key in vault.json is not the one inside your slot.');
+  } else {
     throw new Error('vault.json names an owner key that is not the one inside your slot: it was replaced');
   }
-  console.log(`Owner key ${await fingerprint(vault.ownerKey)}: matches the private key inside your slot`);
 
   // 5. The data key, and the keys it replaced.
   const deks = [opened.dek, ...(await openRetiredKeys(vault, opened.dek))];
   console.log(`Data key ${shown(vault.keyId)}, ${deks.length - 1} retired key(s)`);
 
   // 6. The document index.
-  const manifest = JSON.parse(
-    text(await gunzipIfNeeded(await openFile(deks, vault.id, 'manifest', 'manifest.enc', await readVaultFile(vaultDir, 'manifest.enc')))),
-  );
+  const manifest = await findManifest(vaultDir, deks, vault.id);
   const [allItems, allCollections] = manifestLists(manifest);
   const items = allItems.filter((i) => !i?.deletedAt);
   const collections = new Map(allCollections.filter((c) => isObject(c) && !c.deletedAt).map((c) => [c.id, c]));
@@ -417,6 +503,25 @@ async function main() {
     } catch (e) {
       failed++;
       console.log(`  FAIL  ${shown(item?.fileName)} (${shown(item?.id)}): ${shown(e.message)}`);
+    }
+  }
+
+  // 8. Documents no index entry stands for, not even one that says "deleted".
+  const listed = new Set(allItems.filter(isObject).map((i) => String(i.id).toLowerCase()));
+  const files = (await list(vaultDir, 'docs')).filter((n) => n.endsWith('.enc')).map((n) => n.slice(0, -4));
+  for (const id of files.filter((n) => isUuid(n) && !listed.has(n))) {
+    try {
+      const plain = await openFile(deks, vault.id, 'doc', id, await readVaultFile(vaultDir, 'docs', `${id}.enc`));
+      const dir = join(outDir ?? '', 'Not in the index');
+      const path = join(dir, `${id}.${extensionOf(plain)}`);
+      if (outDir) {
+        await mkdir(dir, { recursive: true });
+        await writeFile(path, plain);
+      }
+      console.log(`  ok    ${path}  ${plain.length} bytes, not in the index`);
+    } catch (e) {
+      failed++;
+      console.log(`  FAIL  docs/${id}.enc, not in the index: ${shown(e.message)}`);
     }
   }
   console.log(failed ? `${failed} document(s) could not be read.` : 'Every document decrypted and checked.');

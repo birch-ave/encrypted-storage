@@ -17,6 +17,7 @@ import {
   isExcludedFromBackup,
   isMassDeletion,
 } from './backup.types';
+import { hasVaultFileHeader } from '../crypto/vault-cipher';
 import { isExternalSyncArtifact } from '../sync/external-sync';
 
 type Side = 'primary' | 'backup';
@@ -47,6 +48,44 @@ export interface FileMerger {
   canMerge(path: string): boolean;
   /** The reconciled bytes. Both sides are then written with the result. */
   merge(path: string, primaryData: ArrayBuffer, backupData: ArrayBuffer): Promise<ArrayBuffer>;
+  /**
+   * The ids of the documents an index (`manifest.enc`) says were deleted. With
+   * it, a document that is gone from one side only counts as deleted when an
+   * index says so. Without it, every missing file does.
+   */
+  deletedDocuments?(manifestData: ArrayBuffer): Promise<Set<string>>;
+  /** Whether the backup's copy of an index lists something the vault's does not. */
+  lacksEntries?(path: string, primaryData: ArrayBuffer, backupData: ArrayBuffer): Promise<boolean>;
+}
+
+/** The document index, whose entries say which documents were deleted. */
+const DOCUMENT_INDEX = 'manifest.enc';
+
+const DOCUMENT = /^docs\/([^/]+)\.enc$/;
+
+/** The vault's copy of a file must not be copied over the backup's. */
+class UnfitForBackupError extends Error {
+  constructor(
+    path: string,
+    /** `damaged`: it does not open. `incomplete`: an index that lacks entries. */
+    readonly reason: 'damaged' | 'incomplete',
+  ) {
+    super(`The vault's "${path}" is ${reason}`);
+    this.name = 'UnfitForBackupError';
+  }
+}
+
+/** `vault.json` did not reach the backup, so nothing after it may. */
+class DescriptorNotWrittenError extends Error {}
+
+/**
+ * The order a run handles paths in: `vault.json`, then the documents, then the
+ * indexes. An upload that is interrupted then never leaves a file behind that
+ * the backup's own key cannot open, or an index listing documents it lacks.
+ */
+function rank(path: string): number {
+  if (path === VAULT_DESCRIPTOR) return 0;
+  return path === DOCUMENT_INDEX || path === 'assets.enc' ? 2 : 1;
 }
 
 /**
@@ -97,6 +136,11 @@ export class BackupEngine {
     private verifier?: FileVerifier,
   ) {}
 
+  /** This run's listing of the backup. */
+  #backupFiles = new Map<string, FileSnapshot>();
+  /** Documents either index marks as deleted; null when nothing here can tell. */
+  #deleted: Set<string> | null = null;
+
   /** This run's folder under {@link VAULT_TRASH_DIR}. */
   #trashStamp = '';
   /** What this run does with deletions found in the backup. */
@@ -120,6 +164,7 @@ export class BackupEngine {
       errors: [],
       trashed: [],
       rejected: [],
+      damaged: [],
       held: [],
     };
 
@@ -145,14 +190,19 @@ export class BackupEngine {
       ...primaryMap.keys(),
       ...backupMap.keys(),
       ...Object.keys(this.manifest.files),
-    ])].filter(path => !isExcludedFromBackup(path));
+    ])].filter(path => !isExcludedFromBackup(path)).sort((a, b) => rank(a) - rank(b));
+
+    this.#backupFiles = backupMap;
+    this.#deleted = await this.#readDeletions(allPaths, primaryMap, backupMap);
 
     // Deletions made in the backup, counted before any is applied. Too many at
     // once is what an emptied, swapped or vandalised backup folder looks like,
     // not what a person deleting documents does, so those wait for the user.
     const remoteDeletions = this.protectPrimary
       ? 0
-      : allPaths.filter(p => primaryMap.has(p) && !backupMap.has(p) && this.manifest.files[p]).length;
+      : allPaths.filter(
+          p => primaryMap.has(p) && !backupMap.has(p) && this.manifest.files[p] && this.#wasDeleted(p),
+        ).length;
     const vaultFiles = allPaths.filter(p => primaryMap.has(p)).length;
     this.#deletionChoice = isMassDeletion(remoteDeletions, vaultFiles)
       ? (opts.massDeletion ?? 'hold')
@@ -168,8 +218,14 @@ export class BackupEngine {
       try {
         await this.#syncFile(path, primaryMap.get(path), backupMap.get(path), result);
       } catch (e) {
-        console.error(`[BackupEngine] Error backing up "${path}":`, e);
-        result.errors.push(path);
+        if (e instanceof UnfitForBackupError) {
+          await this.#repairFromBackup(path, primaryMap.get(path)!, backupMap.get(path), e, result);
+        } else {
+          console.error(`[BackupEngine] Error backing up "${path}":`, e);
+          result.errors.push(path);
+          // The files after it may be under a key only the new vault.json holds.
+          if (e instanceof DescriptorNotWrittenError) break;
+        }
       }
       onProgress?.({ done: ++done, total });
     }
@@ -177,7 +233,7 @@ export class BackupEngine {
     // Only a clean run counts as "synced": a run that failed on some paths
     // left them unbacked-up, and stamping it would show a fresh backup that
     // is not one. Rejected and held paths are left unreconciled the same way.
-    if (!result.errors.length && !result.rejected.length && !result.held.length) {
+    if (!result.errors.length && !result.rejected.length && !result.damaged.length && !result.held.length) {
       this.manifest.lastSyncedAt = new Date().toISOString();
     }
     return result;
@@ -223,6 +279,48 @@ export class BackupEngine {
       console.warn('[BackupEngine] Backup no longer holds the vault — starting over with a clean push.');
       this.manifest.files = {};
     }
+  }
+
+  /**
+   * The documents either side's index marks as deleted. Null when this engine
+   * has no way to read an index. Read only when some document is missing from
+   * one side, since the backup's index may have to be downloaded for it.
+   *
+   * An index that is there but cannot be read counts as marking nothing, so
+   * documents are kept, not removed.
+   */
+  async #readDeletions(
+    paths: string[],
+    primaryMap: Map<string, FileSnapshot>,
+    backupMap: Map<string, FileSnapshot>,
+  ): Promise<Set<string> | null> {
+    if (!this.merger?.deletedDocuments || !this.merger.canMerge(DOCUMENT_INDEX)) return null;
+    const deleted = new Set<string>();
+    const oneSided = (p: string) =>
+      DOCUMENT.test(p) && !!this.manifest.files[p] && primaryMap.has(p) !== backupMap.has(p);
+    if (!paths.some(oneSided)) return deleted;
+    for (const index of [primaryMap.get(DOCUMENT_INDEX), backupMap.get(DOCUMENT_INDEX)]) {
+      if (!index) continue;
+      try {
+        for (const id of await this.merger.deletedDocuments(await index.getData())) deleted.add(id);
+      } catch (e) {
+        console.warn('[BackupEngine] An index could not be read; its deletions are not carried over:', e);
+      }
+    }
+    return deleted;
+  }
+
+  /**
+   * Whether a file one side no longer has was deleted there, not lost.
+   *
+   * No vault ever deletes its index or its `vault.json`. Deleting a document
+   * leaves a tombstone in the index, so one without it went missing some other
+   * way: a virus scanner, a disk fault, an older copy of the folder put back.
+   */
+  #wasDeleted(path: string): boolean {
+    if (this.merger?.canMerge(path)) return false;
+    const doc = DOCUMENT.exec(path);
+    return !doc || !this.#deleted || this.#deleted.has(doc[1]);
   }
 
   /** Returns the current backup manifest (for persistence). */
@@ -465,6 +563,13 @@ export class BackupEngine {
         await this.#applyRemote(path, undefined, backup, backupHash, result);
         return;
       }
+      if (!this.#wasDeleted(path)) {
+        // Lost, not deleted. The vault gets it back, except from a one-way
+        // mirror, which never writes to the vault: there the copy is kept.
+        if (this.protectPrimary) result.damaged.push(path);
+        else await this.#applyRemote(path, undefined, backup, backupHash, result);
+        return;
+      }
       await this.#deleteFromBackup(path);
       delete this.manifest.files[path];
       result.pushed.push(path);
@@ -481,18 +586,16 @@ export class BackupEngine {
         await this.#restoreBackupCopy(path, primary, primaryHash, false, result);
         return;
       }
+      if (!this.#wasDeleted(path) && !this.#deletionsConfirmed) {
+        // Lost over there, not deleted: put it back. A reader, who cannot,
+        // keeps theirs, and the path stays pending.
+        if (!this.protectBackup) await this.#restoreBackupCopy(path, primary, primaryHash, false, result);
+        return;
+      }
       if (this.#deletionChoice === 'hold') {
         // Left exactly as it is: base kept, so the next run (or the user's
         // answer) finds the same deletion again.
         result.held.push(path);
-        return;
-      }
-      if (this.merger?.canMerge(path) && !this.#deletionsConfirmed) {
-        // No vault ever deletes its own index: deleting a document leaves an
-        // entry in it. Trashing it here would make every document vanish from
-        // the vault because one file was removed from the backup. Put it back;
-        // a reader, who cannot, keeps theirs, and the path stays pending.
-        if (!this.protectBackup) await this.#restoreBackupCopy(path, primary, primaryHash, false, result);
         return;
       }
       await this.#trashFromPrimary(path, primary);
@@ -747,9 +850,90 @@ export class BackupEngine {
     await this.#applyRemote(path, primary, backup, backupHash, result);
   }
 
+  /**
+   * Copies the vault's file into the backup, after checking that it is worth
+   * it: throws {@link UnfitForBackupError} for one that would replace a good
+   * copy with a damaged or an emptied one.
+   */
   async #pushFile(path: string, source: FileSnapshot, targetExisted: boolean): Promise<WriteResult> {
     const data = await source.getData();
-    return this.#writeFile(this.backupDir, path, data, targetExisted);
+    if (!(await this.#opens(path, data))) throw new UnfitForBackupError(path, 'damaged');
+    if (await this.#lacksEntries(path, data)) throw new UnfitForBackupError(path, 'incomplete');
+    try {
+      return await this.#writeFile(this.backupDir, path, data, targetExisted);
+    } catch (e) {
+      if (path !== VAULT_DESCRIPTOR) throw e;
+      throw new DescriptorNotWrittenError('vault.json could not be written to the backup', { cause: e });
+    }
+  }
+
+  /** Whether the vault's own copy of a file is sound. One the verifier does not know passes. */
+  async #opens(path: string, data: ArrayBuffer): Promise<boolean> {
+    try {
+      await this.verifier?.verify(path, data);
+      return true;
+    } catch (e) {
+      if ((e as Error)?.name === 'UnknownVaultFileError') return true;
+      console.warn(`[BackupEngine] "${path}" in the vault failed verification and was not backed up:`, e);
+      return false;
+    }
+  }
+
+  /** Whether the backup's copy of an index lists something `data` does not. */
+  async #lacksEntries(path: string, data: ArrayBuffer): Promise<boolean> {
+    const backup = this.#backupFiles.get(path);
+    if (!backup?.size || !this.merger?.lacksEntries || !this.merger.canMerge(path)) return false;
+    const theirs = await backup.getData();
+    // A backup copy that does not open has nothing to lose.
+    return this.merger.lacksEntries(path, data, theirs).catch(() => false);
+  }
+
+  /**
+   * What happens to a file {@link #pushFile} refused. In a two-way backup the
+   * vault gets the backup's good copy: a damaged file is replaced by it and kept
+   * in the trash, an incomplete index is merged with it. Everywhere else, and
+   * without a good copy, both sides stay as they are and the path is reported.
+   *
+   * So they do when the damage is not certain. A file that starts like a vault
+   * file but does not open can be under a new key from another device whose
+   * `vault.json` has not arrived yet, and a `vault.json` that fails can be from a
+   * newer LOX. Replacing either would undo that device's work.
+   */
+  async #repairFromBackup(
+    path: string,
+    primary: FileSnapshot,
+    backup: FileSnapshot | undefined,
+    { reason }: UnfitForBackupError,
+    result: BackupResult,
+  ): Promise<void> {
+    try {
+      const data = backup && !this.protectPrimary ? await backup.getData() : null;
+      if (!backup || !data || !(await this.#verifies(path, data))) {
+        result.damaged.push(path);
+        return;
+      }
+      if (reason === 'incomplete') {
+        await this.#mergeFile(path, primary, backup, data, result);
+        return;
+      }
+      const mine = await primary.getData();
+      if (path === VAULT_DESCRIPTOR || hasVaultFileHeader(mine)) {
+        result.damaged.push(path);
+        return;
+      }
+      await this.#copyToTrash(path, mine);
+      const written = await this.#writeFile(this.primaryDir, path, data, true);
+      this.manifest.files[path] = {
+        baseSha256: await sha256Hex(data),
+        size: data.byteLength,
+        primaryLastModified: written.lastModified,
+        backupLastModified: backup.lastModified,
+      };
+      result.pulled.push(path);
+    } catch (e) {
+      console.error(`[BackupEngine] Could not repair "${path}" from the backup:`, e);
+      result.errors.push(path);
+    }
   }
 
   async #deleteFromBackup(path: string): Promise<void> {

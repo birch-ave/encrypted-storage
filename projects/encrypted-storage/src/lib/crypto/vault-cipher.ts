@@ -195,6 +195,12 @@ async function subkeysOf(rawDek: BufferSource): Promise<Map<CipherPurpose, Crypt
   return keys;
 }
 
+/** Whether `data` starts like a file of this format, whatever key it is under. */
+export function hasVaultFileHeader(data: ArrayBuffer): boolean {
+  const bytes = new Uint8Array(data);
+  return bytes.length > HEADER_LENGTH && MAGIC.every((b, i) => bytes[i] === b);
+}
+
 function isGzip(bytes: Uint8Array): boolean {
   return bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
 }

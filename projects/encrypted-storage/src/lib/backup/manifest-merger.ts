@@ -1,7 +1,7 @@
 import { canonicalJson, type OwnerPublicKey } from '../crypto/owner-signature';
 import { purposeOfFile, VaultCipher } from '../crypto/vault-cipher';
 import { mergeVaultInfos } from '../sharing/vault-trust';
-import { assertSupportedVaultFormat } from '../vault.types';
+import { assertSupportedVaultFormat, VaultTamperedError, type VaultInfo } from '../vault.types';
 
 /** Files this merger knows how to reconcile. */
 const MERGEABLE = new Set(['manifest.enc', 'assets.enc', 'vault.json']);
@@ -107,6 +107,42 @@ export class ManifestMerger {
     throw new Error(`ManifestMerger cannot merge "${path}"`);
   }
 
+  /** The ids of the documents `manifest.enc` says were deleted, for the backup engine. */
+  async deletedDocuments(manifestData: ArrayBuffer): Promise<Set<string>> {
+    const { items } = await this.#decryptJson('manifest.enc', manifestData);
+    const deleted = (Array.isArray(items) ? items : []).filter((i) => i?.deletedAt);
+    return new Set(deleted.map((i) => i.id));
+  }
+
+  /**
+   * Whether `theirs` lists a record that `ours` does not. A record is never
+   * removed from an index, only marked as deleted, so `ours` lost it, or
+   * `theirs` was changed by another device. Always false for `vault.json`,
+   * whose entries are signed and checked instead.
+   */
+  async lacksEntries(path: string, ours: ArrayBuffer, theirs: ArrayBuffer): Promise<boolean> {
+    if (path === 'vault.json') return false;
+    const [a, b] = await Promise.all([this.#decryptJson(path, ours), this.#decryptJson(path, theirs)]);
+    const lists = path === 'manifest.enc' ? MANIFEST_LISTS : ASSETS_LISTS;
+    return lists.some((list) => {
+      const have = new Set((a[list] ?? []).map((r: { id: string }) => r.id));
+      return (b[list] ?? []).some((r: { id: string }) => !have.has(r.id));
+    });
+  }
+
+  /**
+   * The index this device is about to save, with whatever the copy on disk has
+   * that it lacks. Unlike {@link merge}, a value that is not a list of records is
+   * taken from `ours`: here it is known which side the user just changed.
+   */
+  async mergeSave(path: string, ours: ArrayBuffer, onDisk: ArrayBuffer): Promise<ArrayBuffer> {
+    const [mine, disk] = await Promise.all([this.#decryptJson(path, ours), this.#decryptJson(path, onDisk)]);
+    if (!disk || typeof disk !== 'object') throw new Error(`"${path}" holds no index`);
+    const lists = path === 'manifest.enc' ? MANIFEST_LISTS : ASSETS_LISTS;
+    const merged = this.#mergeIndex(mine, disk, lists, true);
+    return this.#unchangedOr(merged, [disk, onDisk], [mine, ours], () => this.#encryptJson(path, merged));
+  }
+
   /**
    * Union of both document manifests.
    *
@@ -155,6 +191,13 @@ export class ManifestMerger {
     assertSupportedVaultFormat(primary);
     assertSupportedVaultFormat(backup);
     const merged = await mergeVaultInfos(primary, backup, this.ownerKey ?? primary.ownerKey);
+    // Slots whose signature is damaged are dropped. When that would leave no way
+    // in for the owner, the damaged ones are still the best there is: the owner's
+    // unlock can sign them again.
+    const hasOwnerSlot = (v: VaultInfo) => v.keys.some((s) => s.kind === 'passphrase' && !s.revokedAt);
+    if (!hasOwnerSlot(merged) && (hasOwnerSlot(primary) || hasOwnerSlot(backup))) {
+      throw new VaultTamperedError('Merging the copies of vault.json would leave no owner slot');
+    }
     return this.#unchangedOr(merged, [primary, primaryData], [backup, backupData], async () =>
       new TextEncoder().encode(JSON.stringify(merged)).buffer as ArrayBuffer,
     );
@@ -193,13 +236,19 @@ export class ManifestMerger {
    * - any other value that differs: the one whose canonical JSON sorts last.
    *   Nothing says which is newer, and taking "the primary's" would have two
    *   devices overwrite each other for ever. An app that wants the latest
-   *   change to win keeps such values as records with an `updatedAt`.
+   *   change to win keeps such values as records with an `updatedAt`. With
+   *   `preferPrimary`, the primary's.
    *
    * A key neither side has stays absent, so the result can compare equal to an
    * input (see `#unchangedOr`). A key removed on one side comes back from the
    * other: the merge can't tell that from one not arrived yet.
    */
-  #mergeIndex(primary: any, backup: any, lists: string[]): Record<string, unknown> {
+  #mergeIndex(
+    primary: any,
+    backup: any,
+    lists: string[],
+    preferPrimary = false,
+  ): Record<string, unknown> {
     const merged = new Map<string, unknown>([
       ['version', Math.max(primary.version ?? 1, backup.version ?? 1)],
     ]);
@@ -211,7 +260,7 @@ export class ManifestMerger {
       } else if (a === undefined || b === undefined) {
         merged.set(key, a === undefined ? b : a);
       } else {
-        merged.set(key, canonicalJson(b) > canonicalJson(a) ? b : a);
+        merged.set(key, !preferPrimary && canonicalJson(b) > canonicalJson(a) ? b : a);
       }
     }
     return Object.fromEntries(merged);

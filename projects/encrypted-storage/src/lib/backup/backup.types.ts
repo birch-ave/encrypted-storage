@@ -105,6 +105,13 @@ export interface BackupResult {
    */
   rejected: string[];
   /**
+   * Files the vault lost or that are damaged in it, which the run did not carry
+   * over to the backup: a document that is missing without having been deleted,
+   * one that does not open, an index that no longer lists what the backup's
+   * does. Only those the run could not repair from the backup are listed.
+   */
+  damaged: string[];
+  /**
    * Deletions made in the backup that the run did not carry into the vault,
    * because there were too many at once ({@link isMassDeletion}). They wait for
    * the user: `SyncRunOptions.massDeletion`.
