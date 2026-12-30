@@ -419,7 +419,7 @@ The full specification — primitives, key hierarchy, the byte layout of every f
 
 ## Checking a vault without this library
 
-[`tools/lox-decrypt.mjs`](tools/lox-decrypt.mjs) is a single script that opens a folder vault and decrypts its documents. It shares no code with the library; the tests run it against vaults the library wrote.
+[`tools/lox-decrypt.mjs`](tools/lox-decrypt.mjs) is a single script that opens a folder vault and decrypts its documents. Next to the documents it writes the decrypted index, and it puts deleted documents, the sync trash, conflict copies and unfinished saves into folders of their own; every file it did not read is listed with the reason. It needs Node 20 or later, and `hash-wasm` only before Node 24.7. It shares no code with the library; the tests run it against vaults the library wrote.
 
 ## Contributing, security, licence
 
