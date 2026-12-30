@@ -7,7 +7,9 @@ import {
   VaultCorruptError,
   VaultVersionError,
 } from '@birch-ave/encrypted-storage/local-file-vault';
-import { BackupService } from './backup/backup.service';
+import { BackupEngine } from './backup/backup-engine';
+import { BackupService, type SyncOptions } from './backup/backup.service';
+import type { BackupManifest } from './backup/backup.types';
 import { GoogleStorageProvider } from './storage/providers/google/google-storage.provider';
 import { InMemoryDirectoryHandle } from './backup/__test__/in-memory-fs';
 import { StorageService } from './storage/storage.service';
@@ -16,8 +18,10 @@ import { NoRecipientSlotError, VaultService } from './vault.service';
 import { generateOwnerKey, importSigner, publicOf } from './crypto/owner-signature';
 import { deriveArgon2Kek, VAULT_KDF_PARAMS } from './crypto/passphrase-kdf';
 import { VaultCipherError } from './crypto/vault-cipher';
-import { signSlot } from './sharing/key-slots';
+import { allRecipientSlots, signSlot } from './sharing/key-slots';
+import { sameRecipientKey, type RecipientPublicKey } from './sharing/recipient-key';
 import { signMeta } from './sharing/vault-trust';
+import { newTestRecipient } from './sharing/recipient-key.testing';
 import {
   LivePassphraseKeySlot,
   LiveRecipientKeySlot,
@@ -1634,6 +1638,283 @@ describe('VaultService', () => {
 
         expect(service.isReady()).toBe(false);
         expect(service.lockReason()).toBe('access-ended');
+      });
+    });
+  });
+
+  describe('a key changed on two devices at once', () => {
+    const text = (s: string) => new TextEncoder().encode(s);
+    const read = async (sealed: ArrayBuffer, id: string) =>
+      new TextDecoder().decode(await service.decryptBinary(sealed, 'doc', id));
+    const unlock = (passphrase = PASSPHRASE) => service.initializeVault({ type: 'passphrase', passphrase });
+    const relock = async () => {
+      service.logout();
+      await select();
+    };
+    const sealManifest = async (id: string) => {
+      await service.writeEncrypted('manifest.enc', { version: 2, items: [{ id }], collections: [] });
+      return new Uint8Array(await (await (await dir.getFileHandle('manifest.enc')).getFile()).arrayBuffer());
+    };
+
+    interface Side {
+      info: VaultInfo;
+      doc: ArrayBuffer;
+      manifest: Uint8Array;
+    }
+
+    /**
+     * One vault with three recipients. Device "a" revokes Ann, device "b" revokes Bob, neither
+     * knowing of the other. Cleo keeps her access. The session is the one of device "b".
+     */
+    async function fork(onB: () => Promise<void> = async () => {}): Promise<{ a: Side; b: Side; keys: RecipientPublicKey[] }> {
+      await createLockedVault();
+      const requests = [];
+      for (const who of ['ann', 'bob', 'cleo']) requests.push(await service.createJoinKey(`${who} passphrase`));
+      await unlock();
+      const slots = [];
+      for (const r of requests) slots.push(await service.createInvite({ key: r.publicKey }, { role: 'writer' }));
+      const before = JSON.stringify(await vaultJson(dir));
+
+      const revokeOn = async (name: 'a' | 'b', slotId: string): Promise<Side> => {
+        dir.addFile('vault.json', before);
+        await dir.removeEntry('manifest.enc').catch(() => undefined);
+        await relock();
+        await unlock();
+        if (name === 'b') await onB();
+        await service.revokeInvite(slotId);
+        const doc = await service.encryptBinary(text(name), 'doc', name);
+        const manifest = await sealManifest(name);
+        return { info: await vaultJson(dir), doc, manifest };
+      };
+      const a = await revokeOn('a', slots[0].slotId);
+      const b = await revokeOn('b', slots[1].slotId);
+      expect(a.info.keyId).not.toBe(b.info.keyId);
+      return { a, b, keys: requests.map((r) => r.publicKey) };
+    }
+
+    /** A folder holding what device "a" uploaded. */
+    function backupOf(side: Side): InMemoryDirectoryHandle {
+      const folder = new InMemoryDirectoryHandle('backup');
+      folder.addFile('vault.json', JSON.stringify(side.info));
+      folder.addFile('manifest.enc', side.manifest);
+      return folder;
+    }
+
+    /** One real sync with the options the service hands to the backup service. */
+    async function syncWith(folder: InMemoryDirectoryHandle) {
+      backup.initialize.mockClear();
+      await relock();
+      await unlock();
+      return syncOpenVaultWith(folder);
+    }
+
+    async function syncOpenVaultWith(folder: InMemoryDirectoryHandle) {
+      const engine = new BackupEngine(
+        asHandle(dir),
+        asHandle(folder),
+        { version: 1, backupType: 'google', lastSyncedAt: null, files: {} } as unknown as BackupManifest,
+        false,
+        false,
+        options?.merger,
+        options?.verifier,
+      );
+      return engine.sync();
+    }
+
+    let options: SyncOptions | undefined;
+    beforeEach(async () => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      // The options reach the backup service only for a vault that has a backup.
+      backup.initialize.mockImplementation((async (...args: unknown[]) => {
+        options = args[3] as SyncOptions;
+      }) as never);
+      vi.spyOn(service, 'getBackups').mockResolvedValue([{ providerType: 'local', providerConfig: {} }] as never);
+    });
+    afterEach(() => backup.initialize.mockImplementation(async () => {}));
+
+    async function expectWhole({ a, b }: { a: Side; b: Side }) {
+      expect(await read(a.doc, 'a')).toBe('a');
+      expect(await read(b.doc, 'b')).toBe('b');
+    }
+
+    it('a sync gives both sides one key that opens the files of both', async () => {
+      const sides = await fork();
+      const folder = backupOf(sides.a);
+      await syncWith(folder);
+
+      const merged = await vaultJson(dir);
+      expect(await vaultJson(folder)).toEqual(merged);
+      expect([sides.a.info.keyId, sides.b.info.keyId]).not.toContain(merged.keyId);
+      expect(merged.retiredKeys!.map((k) => k.id)).toEqual(
+        expect.arrayContaining([sides.a.info.keyId, sides.b.info.keyId]),
+      );
+
+      await service.refreshFromStorage();
+      await expectWhole(sides);
+      // The next run finds the index of the other side readable, and merges it.
+      await syncOpenVaultWith(folder);
+      const { items } = (await service.readEncrypted('manifest.enc')) as { items: { id: string }[] };
+      expect(items.map((i) => i.id).sort()).toEqual(['a', 'b']);
+
+      await relock();
+      await unlock();
+      await expectWhole(sides);
+    });
+
+    it('both revocations hold, and who was not revoked keeps access', async () => {
+      const sides = await fork();
+      await syncWith(backupOf(sides.a));
+      const merged = await vaultJson(dir);
+      const [ann, bob, cleo] = sides.keys.map((k) => allRecipientSlots(merged).find((s) => sameRecipientKey(s.recipientKey, k))!);
+      for (const revoked of [ann, bob]) {
+        expect(revoked.revokedAt).toEqual(expect.any(String));
+        expect('wrappedDek' in revoked).toBe(false);
+      }
+      expect(cleo.revokedAt).toBeUndefined();
+      for (const who of ['ann', 'bob']) {
+        await relock();
+        await expect(service.initializeVault({ type: 'recipient', passphrase: `${who} passphrase` })).rejects.toThrow();
+      }
+      await relock();
+      await service.initializeVault({ type: 'recipient', passphrase: 'cleo passphrase' });
+      await expectWhole(sides);
+    });
+
+    it('the other device follows, with its session open', async () => {
+      const sides = await fork();
+      await syncWith(backupOf(sides.a));
+      const merged = JSON.stringify(await vaultJson(dir));
+
+      dir.addFile('vault.json', JSON.stringify(sides.a.info));
+      await relock();
+      await unlock();
+      dir.addFile('vault.json', merged);
+      await service.refreshFromStorage();
+      await expectWhole(sides);
+      expect(JSON.stringify(await vaultJson(dir))).toBe(merged);
+    });
+
+    it('conflict copies of a sync client are folded in by one unlock', async () => {
+      const sides = await fork();
+      const suffix = 'sync-conflict-20260902-101500-ABCDEFG';
+      dir.addFile(`vault.${suffix}.json`, JSON.stringify(sides.a.info));
+      dir.addFile(`manifest.${suffix}.enc`, sides.a.manifest);
+      await relock();
+      await unlock();
+
+      expect((await names(dir)).filter((n) => n.includes('sync-conflict'))).toEqual([]);
+      await expectWhole(sides);
+      const { items } = (await service.readEncrypted('manifest.enc')) as { items: { id: string }[] };
+      expect(items.map((i) => i.id).sort()).toEqual(['a', 'b']);
+    });
+
+    it('a vault.json replaced under an open session is merged with it, on disk too', async () => {
+      const sides = await fork();
+      dir.addFile('vault.json', JSON.stringify(sides.a.info));
+      await service.refreshFromStorage();
+      await expectWhole(sides);
+      await relock();
+      await unlock();
+      await expectWhole(sides);
+    });
+
+    it('an invite made on one side after the change is kept', async () => {
+      const { a } = await fork();
+      const dora = await service.createJoinKey('dora passphrase');
+      await service.createInvite({ key: dora.publicKey }, { role: 'reader' });
+      await syncWith(backupOf(a));
+      await relock();
+      await service.initializeVault({ type: 'recipient', passphrase: 'dora passphrase' });
+      expect(await read(a.doc, 'a')).toBe('a');
+    });
+
+    it('a recipient cannot merge them: both copies stay, and nothing else is uploaded', async () => {
+      const { a, b } = await fork();
+      const folder = backupOf(a);
+      const docs = await dir.getDirectoryHandle('docs', { create: true });
+      docs.addFile('b.enc', new Uint8Array(b.doc));
+      service.logout();
+      await select();
+      await service.initializeVault({ type: 'recipient', passphrase: 'cleo passphrase' });
+      const result = await syncOpenVaultWith(folder);
+      expect(result.errors).toEqual(['vault.json']);
+      expect(await vaultJson(dir)).toEqual(b.info);
+      expect(await vaultJson(folder)).toEqual(a.info);
+      expect(result.pushed).toEqual([]);
+    });
+
+    it('with another passphrase on one side both copies stay, until it is the same again', async () => {
+      const other = 'a passphrase set on device b';
+      const sides = await fork(() => service.changePassphrase(PASSPHRASE, other));
+      const folder = backupOf(sides.a);
+      await relock();
+      await unlock(other);
+      expect((await syncOpenVaultWith(folder)).errors).toEqual(['vault.json']);
+      expect(await vaultJson(dir)).toEqual(sides.b.info);
+      expect(await vaultJson(folder)).toEqual(sides.a.info);
+
+      await service.changePassphrase(other, PASSPHRASE);
+      expect((await syncOpenVaultWith(folder)).errors).toEqual([]);
+      await service.refreshFromStorage();
+      await expectWhole(sides);
+    });
+
+    it('a copy with another key that the owner did not sign changes nothing', async () => {
+      const { a, b } = await fork();
+      const folder = backupOf({ ...a, info: { ...a.info, name: 'Phishing' } });
+      await syncWith(folder);
+      expect(await vaultJson(dir)).toEqual(b.info);
+    });
+
+    it('a sync that changed the key runs once more, for the files under the other one', async () => {
+      const sides = await fork();
+      const folder = backupOf(sides.a);
+      await relock();
+      await unlock();
+      const runBackup = vi.fn(async () => {
+        const r = await syncOpenVaultWith(folder);
+        return !!(r.pulled.length || r.merged.length);
+      });
+      Object.assign(backup, { runBackup });
+      await service.runBackup();
+      expect(runBackup).toHaveBeenCalledTimes(2);
+      const { items } = (await service.readEncrypted('manifest.enc')) as { items: { id: string }[] };
+      expect(items.map((i) => i.id).sort()).toEqual(['a', 'b']);
+      await service.runBackup();
+      expect(runBackup).toHaveBeenCalledTimes(3);
+    });
+
+    describe('while this session still has the old key', () => {
+      /** The vault open with its first key, and vault.json on disk already moved on. */
+      async function stale() {
+        await createLockedVault();
+        const join = await service.createJoinKey(RECIPIENT_PASSPHRASE);
+        await unlock();
+        const { slotId } = await service.createInvite({ key: join.publicKey }, { role: 'writer' });
+        const before = JSON.stringify(await vaultJson(dir));
+        await service.revokeInvite(slotId);
+        const after = JSON.stringify(await vaultJson(dir));
+        dir.addFile('vault.json', before);
+        await relock();
+        await unlock();
+        dir.addFile('vault.json', after);
+        return after;
+      }
+
+      it.each<[string, () => Promise<unknown>]>([
+        ['changing the passphrase', () => service.changePassphrase(PASSPHRASE, 'a new passphrase')],
+        [
+          'an invite',
+          async () => service.createInvite({ key: (await newTestRecipient()).publicKey }, { role: 'reader' }),
+        ],
+        ['a new name', () => service.renameVault('Other')],
+      ])('%s is refused, and vault.json left alone', async (_, change) => {
+        const after = await stale();
+        await expect(change()).rejects.toThrow('dox.app.sharing.error-key-changed');
+        expect(await fileText(dir, 'vault.json')).toBe(after);
+        await relock();
+        await unlock();
+        expect(service.isReady()).toBe(true);
       });
     });
   });

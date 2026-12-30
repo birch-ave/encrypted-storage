@@ -19,6 +19,7 @@ import {
 } from './backup.types';
 import { hasVaultFileHeader } from '../crypto/vault-cipher';
 import { isExternalSyncArtifact } from '../sync/external-sync';
+import { VaultKeyMismatchError } from '../vault.types';
 
 type Side = 'primary' | 'backup';
 
@@ -223,8 +224,9 @@ export class BackupEngine {
         } else {
           console.error(`[BackupEngine] Error backing up "${path}":`, e);
           result.errors.push(path);
-          // The files after it may be under a key only the new vault.json holds.
-          if (e instanceof DescriptorNotWrittenError) break;
+          // The files after it may be under a key that the backup's vault.json does not
+          // hold, because the vault's did not arrive or the two cannot be merged.
+          if (e instanceof DescriptorNotWrittenError || e instanceof VaultKeyMismatchError) break;
         }
       }
       onProgress?.({ done: ++done, total });

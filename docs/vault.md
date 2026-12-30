@@ -612,6 +612,28 @@ re-encrypted.
    the new DEK.
 5. Sign every slot and `metaSig` with the new `keyId`.
 
+#### Two keys at once
+
+Two devices that revoke someone while apart each move the vault to a key of their own.
+Then neither copy of `vault.json` lists the other's `keyId` in `retiredKeys`. Neither key
+can win: whoever was revoked on one device may hold the other's. The owner's open vault puts
+the copies together as soon as it meets both, in a backup, as a conflict copy, or in its
+folder:
+
+1. Check both copies against the owner key, and open an owner slot of each with the
+   owner's passphrase. If either fails, change neither copy.
+2. Generate a new DEK and `keyId`.
+3. Put both DEKs and everything either copy had retired into `retiredKeys`, under the new DEK.
+4. Merge the slots by `id`, a tombstone winning over a live slot. Wrap the live recipient
+   slots for the new DEK, and replace the two owner slots with a new one.
+5. Take the name with the later `renamedAt`. Sign everything with the new `keyId`.
+
+Every other device sees a copy that retired its own key, and follows as after any re-key.
+Until then a sync that cannot merge them leaves both as they are and uploads nothing: files
+under one key are of no use next to a `vault.json` that holds the other. The same goes for
+step 1 when the passphrase was changed on one device only. Setting it to the same one
+on both lets them merge.
+
 An open session on another device that receives the new `vault.json` tries its
 unlock secret against the new slots, and locks itself if that fails.
 

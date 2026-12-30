@@ -29,6 +29,12 @@ import { hasRetired } from './retired-keys';
  *    revoking the owner) both.
  */
 
+/**
+ * Puts two checked copies of a vault with unrelated keys together under a new
+ * key. Throws {@link VaultKeyMismatchError} when it cannot open both.
+ */
+export type ForkMerger = (a: VaultInfo, b: VaultInfo) => Promise<VaultInfo>;
+
 /** The value the descriptive fields' signature covers. */
 export function metaSignable(
   info: Pick<VaultInfo, 'id' | 'keyId' | 'name' | 'renamedAt' | 'type' | 'ownerKey' | 'retiredKeys'>,
@@ -87,13 +93,20 @@ export async function checkVaultInfo(info: VaultInfo, ownerKey: OwnerPublicKey):
  * Copies with different key ids are two generations: the one whose
  * `retiredKeys` names the other's key id is the later one and wins whole,
  * since every slot it holds wraps the newer DEK and the older copy's slots
- * wrap one that is retired. Two copies that do not know each other's key are
- * refused ({@link VaultKeyMismatchError}).
+ * wrap one that is retired.
+ *
+ * Two copies that do not know each other's key come from two devices that each
+ * changed it while apart. Only the owner can put them together, since it takes
+ * a new key that both old ones are retired under: that is `mergeFork`, which
+ * gets both copies checked. Without it, or when one of them does not check out,
+ * they are refused ({@link VaultKeyMismatchError}): each may be the only one
+ * that opens the files written with its key.
  */
 export async function mergeVaultInfos(
   local: VaultInfo,
   remote: VaultInfo,
   ownerKey: OwnerPublicKey,
+  mergeFork?: ForkMerger,
 ): Promise<VaultInfo> {
   if (local.keyId !== remote.keyId) {
     const [newer, older] = hasRetired(local, remote.keyId)
@@ -101,7 +114,14 @@ export async function mergeVaultInfos(
       : hasRetired(remote, local.keyId)
         ? [remote, local]
         : [null, null];
-    if (!newer || !older) throw new VaultKeyMismatchError(local.keyId, remote.keyId);
+    if (!newer || !older) {
+      const mismatch = new VaultKeyMismatchError(local.keyId, remote.keyId);
+      if (!mergeFork || local.id !== remote.id) throw mismatch;
+      const both = await Promise.all([checkVaultInfo(local, ownerKey), checkVaultInfo(remote, ownerKey)]).catch(() => {
+        throw mismatch;
+      });
+      return mergeFork(...both);
+    }
     const checkedNewer = await checkVaultInfo(newer, ownerKey).catch(() => null);
     if (checkedNewer) return checkedNewer;
     // A "newer" copy without the owner's signature is not a re-key at all.

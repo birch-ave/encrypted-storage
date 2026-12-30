@@ -1,6 +1,6 @@
 import { canonicalJson, type OwnerPublicKey } from '../crypto/owner-signature';
 import { purposeOfFile, VaultCipher } from '../crypto/vault-cipher';
-import { mergeVaultInfos } from '../sharing/vault-trust';
+import { mergeVaultInfos, type ForkMerger } from '../sharing/vault-trust';
 import { assertSupportedVaultFormat, VaultTamperedError, type VaultInfo } from '../vault.types';
 
 /** Files this merger knows how to reconcile. */
@@ -65,10 +65,14 @@ export class ManifestMerger {
    * `ownerKey` is the owner key this device trusts for the vault. Without one
    * (a vault this device has never opened), the local copy's own owner key is
    * taken: what this device already holds is the reference.
+   *
+   * `mergeFork` puts two copies of `vault.json` with unrelated keys together. Only
+   * an open vault's owner can; without it they are refused.
    */
   constructor(
     private cipher: VaultCipher | null,
     private ownerKey: OwnerPublicKey | null = null,
+    private mergeFork?: ForkMerger,
   ) {}
 
   canMerge(path: string): boolean {
@@ -180,7 +184,7 @@ export class ManifestMerger {
    *
    * Refuses, by throwing, to merge a copy in a format this build does not open
    * (newer, so an old build never rewrites a newer format, or older), two
-   * copies naming different DEKs, and two copies neither of which checks out.
+   * copies with unrelated DEKs that `mergeFork` cannot put together, and two copies neither of which checks out.
    *
    * This file is not encrypted — it is what *holds* the wrapped keys — so it is
    * merged as plaintext JSON.
@@ -190,7 +194,7 @@ export class ManifestMerger {
     const backup: unknown = this.#parseJson(backupData);
     assertSupportedVaultFormat(primary);
     assertSupportedVaultFormat(backup);
-    const merged = await mergeVaultInfos(primary, backup, this.ownerKey ?? primary.ownerKey);
+    const merged = await mergeVaultInfos(primary, backup, this.ownerKey ?? primary.ownerKey, this.mergeFork);
     // Slots whose signature is damaged are dropped. When that would leave no way
     // in for the owner, the damaged ones are still the best there is: the owner's
     // unlock can sign them again.

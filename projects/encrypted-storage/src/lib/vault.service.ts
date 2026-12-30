@@ -57,7 +57,7 @@ import {
   unwrapAsRecipient,
   unwrapWithPassphrase,
 } from './sharing/key-slots';
-import { checkVaultInfo, mergeVaultInfos, signMeta, verifiedSlots } from './sharing/vault-trust';
+import { checkVaultInfo, mergeVaultInfos, signMeta, verifiedSlots, type ForkMerger } from './sharing/vault-trust';
 import { type ParsedJoinRequest } from './sharing/invite';
 import {
   createRecipientKey,
@@ -104,6 +104,7 @@ import {
   VaultInfo,
   VaultKeySlot,
   VaultRole,
+  VaultKeyMismatchError,
   VaultTamperedError,
   VaultType,
 } from './vault.types';
@@ -142,6 +143,9 @@ export class NoRecipientSlotError extends Error {
     this.name = 'NoRecipientSlotError';
   }
 }
+
+/** The vault's key is not the one this session unlocked with. Also the message's translation key. */
+const KEY_CHANGED = 'dox.app.sharing.error-key-changed';
 
 const WRONG_SHARE_PASSPHRASE = 'Wrong passphrase for the share key on this device';
 
@@ -1107,38 +1111,16 @@ export class VaultService {
     let ownerSlotId = '';
 
     const next = await this.#updateVaultInfoOnDisk(async (info) => {
-      // A re-key made elsewhere since this session unlocked: this device's
-      // DEK is not the vault's any more, and wrapping it again would undo it.
-      if (info.keyId !== current.keyId) throw new Error('dox.app.sharing.error-key-changed');
       const ctx = { id: info.id, keyId };
       const proven = await this.#resolveWithPassphrase(info, passphrase);
-      const keys: VaultKeySlot[] = [];
-      for (const slot of info.keys) {
-        if (slot.revokedAt) {
-          keys.push(await signSlot(signer, ctx, tombstoneOf(slot, slot.revokedAt)));
-        } else if (slot.kind === 'recipient' && !revoke.has(slot.id)) {
-          const live = slot as LiveRecipientKeySlot;
-          const opts = live.label !== undefined ? { role: live.role, label: live.label } : { role: live.role };
-          keys.push(
-            await signSlot(
-              signer,
-              ctx,
-              await createRecipientSlot(this.#crypto, newDek, live.recipientKey, opts, live),
-            ),
-          );
-        } else if (slot.kind === 'passphrase' && slot.id === proven.slot.id) {
-          const owner = await signSlot(
-            signer,
-            ctx,
-            await createPassphraseSlot(this.#crypto, newDek, signingKey, passphrase, this.#kdfParams),
-          );
-          ownerSlotId = owner.id;
-          keys.push(owner);
-        } else {
-          // A revoked recipient, or an owner slot this passphrase does not open.
-          keys.push(await signSlot(signer, ctx, tombstoneOf(slot, now)));
-        }
-      }
+      const owner = await signSlot(
+        signer,
+        ctx,
+        await createPassphraseSlot(this.#crypto, newDek, signingKey, passphrase, this.#kdfParams),
+      );
+      ownerSlotId = owner.id;
+      const others = info.keys.filter((s) => s.id !== proven.slot.id);
+      const keys = [owner, ...(await this.#rewrapSlots(signer, ctx, newDek, others, revoke, now))];
       const retiredKeys = await retireKeys(
         this.#crypto,
         newDek,
@@ -1155,6 +1137,98 @@ export class VaultService {
     this.#activeSlotId.set(ownerSlotId);
     await this.#restoreCloudTokens();
     await this.#initializeBackupsIfConfigured();
+  }
+
+  /**
+   * `slots` for a new DEK: a recipient's wrapped again, unless it is in `revoke`,
+   * and a tombstone for everything else, an owner slot included.
+   */
+  async #rewrapSlots(
+    signer: CryptoKey,
+    ctx: { id: string; keyId: string },
+    newDek: ArrayBuffer,
+    slots: VaultKeySlot[],
+    revoke: ReadonlySet<string>,
+    now: string,
+  ): Promise<VaultKeySlot[]> {
+    const keys: VaultKeySlot[] = [];
+    for (const slot of slots) {
+      if (slot.kind === 'recipient' && !slot.revokedAt && !revoke.has(slot.id)) {
+        const live = slot as LiveRecipientKeySlot;
+        const opts = live.label !== undefined ? { role: live.role, label: live.label } : { role: live.role };
+        const wrapped = await createRecipientSlot(this.#crypto, newDek, live.recipientKey, opts, live);
+        keys.push(await signSlot(signer, ctx, wrapped));
+      } else {
+        keys.push(await signSlot(signer, ctx, tombstoneOf(slot, slot.revokedAt ?? now)));
+      }
+    }
+    return keys;
+  }
+
+  /**
+   * Puts two copies of `vault.json` together that moved to different keys on two
+   * devices, neither knowing of the other (`docs/vault.md`, "Two keys at once").
+   *
+   * Neither key can simply win: whoever was revoked on one device may hold the
+   * other device's key. So the vault moves to a third one, under which both are
+   * retired. Everything written on either side stays readable, and what either
+   * side revoked is revoked.
+   *
+   * Only while the owner has the vault open. It takes their passphrase to open
+   * both copies; when it was changed on one side only, they stay apart.
+   */
+  readonly #mergeFork: ForkMerger = async (a, b) => {
+    const signer = this.#signer;
+    const signingKey = this.#signingKey;
+    const passphrase = this.#unlockSecret;
+    if (this.#role() !== 'owner' || !signer || !signingKey || !passphrase) {
+      throw new VaultKeyMismatchError(a.keyId, b.keyId);
+    }
+    const open = async (info: VaultInfo) => {
+      const found = await this.#signedSlotFor(info.keys, passphrase);
+      if (!found) throw new VaultKeyMismatchError(a.keyId, b.keyId);
+      const { rawDek } = found.opened;
+      return { slotId: found.slot.id, rawDek, retired: await openRetiredKeys(this.#crypto, rawDek, info) };
+    };
+    const [openA, openB] = [await open(a), await open(b)];
+
+    const { rawKey: newDek } = await this.#crypto.generateDek();
+    const now = new Date().toISOString();
+    const ctx = { id: a.id, keyId: newKeyId() };
+    const owner = await createPassphraseSlot(this.#crypto, newDek, signingKey, passphrase, this.#kdfParams);
+    const replaced = new Set([openA.slotId, openB.slotId]);
+    const others = mergeKeySlots(a.keys, b.keys).filter((s) => !replaced.has(s.id));
+
+    const older = new Map([...openA.retired, ...openB.retired].map((k) => [k.id, k]));
+    older.set(b.keyId, { id: b.keyId, rawDek: openB.rawDek, retiredAt: now });
+    const newestFirst = [...older.values()].sort((x, y) => y.retiredAt.localeCompare(x.retiredAt));
+    const meta: VaultInfo = {
+      ...((b.renamedAt ?? '') > (a.renamedAt ?? '') ? b : a),
+      keyId: ctx.keyId,
+      retiredKeys: await retireKeys(this.#crypto, newDek, { id: a.keyId, rawDek: openA.rawDek }, newestFirst, now),
+    };
+    return {
+      ...meta,
+      keys: [
+        await signSlot(signer, ctx, owner),
+        ...(await this.#rewrapSlots(signer, ctx, newDek, others, new Set(), now)),
+      ],
+      metaSig: await signMeta(signer, meta),
+    };
+  };
+
+  /**
+   * `info`, read from the open vault's folder, merged with what this session
+   * holds. When that took a new key, it is on disk before anything uses it.
+   */
+  async #mergeWithOpen(open: VaultInfo, info: VaultInfo, ownerKey: OwnerPublicKey): Promise<VaultInfo> {
+    const merged = await mergeVaultInfos(open, info, ownerKey, this.#mergeFork);
+    const handle = this.vault()?.dir?.handle;
+    if (merged.keyId !== open.keyId && merged.keyId !== info.keyId && handle) {
+      await this.#writeJsonRaw(await handle.getFileHandle('vault.json', { create: false }), merged);
+      await this.#copyVaultInfo(handle, merged);
+    }
+    return merged;
   }
 
   /** Makes `rawDek` (with {@link #retiredDeks}) the key the open vault reads and writes with. */
@@ -1298,6 +1372,10 @@ export class VaultService {
    * The copy on disk goes through the format check first: a sync may have
    * brought in a `vault.json` written by a newer LOX, and rewriting that in
    * this build's format would downgrade it for every device.
+   *
+   * Refused when the vault moved to another key since this session unlocked. What
+   * the callers wrap and sign is for the key they hold: a new passphrase would
+   * not open the vault, and a re-key would undo the other one.
    */
   async #updateVaultInfoOnDisk(
     mutate: (info: VaultInfo) => VaultInfo | Promise<VaultInfo>,
@@ -1308,7 +1386,11 @@ export class VaultService {
     const fh = await handle.getFileHandle('vault.json', { create: false });
     const onDisk: unknown = JSON.parse(await (await fh.getFile()).text());
     assertSupportedVaultFormat(onDisk);
-    const base = await mergeVaultInfos(this.#vault ?? onDisk, onDisk, this.#ownerKey);
+    const open = this.#vault ?? onDisk;
+    const base = await mergeVaultInfos(open, onDisk, this.#ownerKey).catch((e) => {
+      throw e instanceof VaultKeyMismatchError ? new Error(KEY_CHANGED, { cause: e }) : e;
+    });
+    if (base.keyId !== open.keyId) throw new Error(KEY_CHANGED);
 
     const next = await mutate(base);
     await this.#writeJsonRaw(fh, next);
@@ -1423,7 +1505,7 @@ export class VaultService {
     const ownerKey = this.#ownerKey;
     return {
       readOnly: this.#role() === 'reader',
-      merger: cipher ? new ManifestMerger(cipher, ownerKey) : undefined,
+      merger: cipher ? new ManifestMerger(cipher, ownerKey, this.#mergeFork) : undefined,
       verifier: cipher && ownerKey ? new VaultFileVerifier(cipher, ownerKey) : REJECT_ALL,
     };
   }
@@ -2021,7 +2103,7 @@ export class VaultService {
       // Now that the key is available, the encrypted indexes can be healed too —
       // and it has to happen before the init callbacks, which are what read them.
       if (!this.isReadOnly()) {
-        await this.#healSyncConflicts(handle, this.#cipher, this.#ownerKey);
+        await this.#healOpenVault(handle);
       }
 
       initStarted = true;
@@ -2616,10 +2698,19 @@ export class VaultService {
    * A full reload only when the run actually pulled something; otherwise the
    * cheap slot-only read, which is all a pure push can have changed.
    *
+   * When the run brought in another key, it runs once more: files written with
+   * that key could not be checked the first time and were left out.
+   *
    * `opts.massDeletion` answers a mass deletion an earlier run held back (see
    * `BackupService.syncReports`); pass it with the destination's `providerType`.
    */
   async runBackup(providerType?: string, opts?: SyncRunOptions): Promise<void> {
+    const keyId = this.#vault?.keyId;
+    await this.#runBackupOnce(providerType, opts);
+    if (keyId && this.#vault && this.#vault.keyId !== keyId) await this.#runBackupOnce(providerType, opts);
+  }
+
+  async #runBackupOnce(providerType?: string, opts?: SyncRunOptions): Promise<void> {
     const pulled = await this.#backup.runBackup(providerType, opts);
 
     const handle = this.vault()?.dir?.handle;
@@ -2647,7 +2738,7 @@ export class VaultService {
     try {
       const info = await this.readVaultInfo();
       if (!info || !this.#ownerKey) return;
-      await this.#adoptSynced(await mergeVaultInfos(this.#vault, info, this.#ownerKey));
+      await this.#adoptSynced(await this.#mergeWithOpen(this.#vault, info, this.#ownerKey));
     } catch (e) {
       console.warn('[VaultService] Could not refresh key slots:', e);
     }
@@ -3355,7 +3446,7 @@ export class VaultService {
     ownerKey: OwnerPublicKey | null,
   ): Promise<void> {
     try {
-      const healer = new SyncConflictHealer(new ManifestMerger(cipher, ownerKey));
+      const healer = new SyncConflictHealer(new ManifestMerger(cipher, ownerKey, this.#mergeFork));
       const { healed, unreconciled } = await healer.heal(handle);
       if (healed.length) {
         console.info('[VaultService] Reconciled external-sync conflict copies:', healed);
@@ -3365,6 +3456,20 @@ export class VaultService {
       }
     } catch (e) {
       console.warn('[VaultService] Conflict healing failed (non-fatal):', e);
+    }
+  }
+
+  /**
+   * Heals the open vault's folder. A conflict copy of `vault.json` can bring in
+   * another key, and the copies of the indexes next to it are written with that
+   * one: then this session takes the key over and goes through them again.
+   */
+  async #healOpenVault(handle: FileSystemDirectoryHandle): Promise<void> {
+    await this.#healSyncConflicts(handle, this.#cipher, this.#ownerKey);
+    const keyId = this.#vault?.keyId;
+    await this.#refreshKeySlots();
+    if (this.#vault && this.#vault.keyId !== keyId) {
+      await this.#healSyncConflicts(handle, this.#cipher, this.#ownerKey);
     }
   }
 
@@ -3393,8 +3498,9 @@ export class VaultService {
     // the top of one would drop the change it is persisting.
     if (this.#writesInFlight > 0) return false;
 
-    await this.#healSyncConflicts(handle, this.#cipher, this.#ownerKey);
-
+    await this.#healOpenVault(handle);
+    // The vault moved to a key this session cannot open, and was locked.
+    if (!this.#masterKey()) return true;
     await this.#reloadFromDisk(handle);
     return true;
   }
@@ -3414,7 +3520,7 @@ export class VaultService {
     const refreshed = await this.readVaultInfo(handle);
     if (refreshed && this.#vault && this.#ownerKey) {
       try {
-        await this.#adoptSynced(await mergeVaultInfos(this.#vault, refreshed, this.#ownerKey));
+        await this.#adoptSynced(await this.#mergeWithOpen(this.#vault, refreshed, this.#ownerKey));
       } catch (e) {
         console.warn('[VaultService] vault.json on disk did not check out; keeping the open copy:', e);
       }

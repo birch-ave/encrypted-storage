@@ -656,9 +656,10 @@ describe('BackupEngine', () => {
     // vault.json copies the merger must not combine — a different DEK, or a
     // format from a newer LOX — are reported against the path, and the run
     // carries on with both copies exactly as they were.
-    for (const [label, theirs] of [
-      ['name a different key', { keyId: 'k-other' }],
-      ['come from a newer LOX', { version: 5 }],
+    for (const [label, theirs, pushed] of [
+      // Files under this vault's key would be of no use to who opens the backup.
+      ['name a different key', { keyId: 'k-other' }, []],
+      ['come from a newer LOX', { version: 5 }, ['other.enc']],
     ] as const) {
       it(`reports, and leaves alone, vault.json copies that ${label}`, async () => {
         const key = await generateOwnerKey();
@@ -676,7 +677,7 @@ describe('BackupEngine', () => {
         const other = JSON.stringify({ ...base, ...theirs });
         primary.addFile('vault.json', mine);
         backup.addFile('vault.json', other);
-        primary.addFile('other.enc', 'still synced');
+        primary.addFile('other.enc', 'other');
 
         const result = await new BackupEngine(
           primary as unknown as FileSystemDirectoryHandle,
@@ -691,7 +692,7 @@ describe('BackupEngine', () => {
         expect(result.merged).toEqual([]);
         expect(await primary.readFile('vault.json')).toBe(mine);
         expect(await backup.readFile('vault.json')).toBe(other);
-        expect(result.pushed).toContain('other.enc');
+        expect(result.pushed).toEqual(pushed);
       });
     }
   });

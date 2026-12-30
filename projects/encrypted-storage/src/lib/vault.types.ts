@@ -122,7 +122,9 @@ export class VaultFormatUnsupportedError extends Error {
 /**
  * Thrown when two copies of `vault.json` name different DEKs (different
  * {@link VaultInfo.keyId}s). Merging them would mix slots that unwrap
- * different keys, so they are left as they are and the path is reported.
+ * different keys, so they are left as they are and the path is reported. The
+ * owner's open vault puts them together under a new key, if its passphrase opens
+ * both (`ForkMerger`).
  */
 export class VaultKeyMismatchError extends Error {
   readonly code = 'VAULT_KEY_MISMATCH';

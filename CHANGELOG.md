@@ -16,6 +16,14 @@ Versions follow [Semantic Versioning](https://semver.org).
   passphrase, is also in `.lox-copies/` of the recipient's vault folder. It is written
   the next time the vault is opened, and never backed up. `lox-decrypt.mjs` opens shared
   vaults with it.
+- Two devices that each revoked someone while apart can sync again. Before, each had moved
+  the vault to a key of its own, and no sync could ever merge the two. Now the owner's
+  device moves the vault to a new key that opens the files of both. As long as they
+  cannot be merged, a sync uploads nothing under the other key.
+- `VaultService.runBackup` runs a second time when the first run brought in another key.
+- Changing the passphrase, inviting someone or renaming the vault is refused with
+  `dox.app.sharing.error-key-changed` when another device changed the key since the vault
+  was opened. Before, the new passphrase or invite did not open the vault.
 
 ## 2.1.1 - 2026-12-30
 
