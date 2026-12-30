@@ -2,6 +2,14 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
+## Unreleased
+
+- A restore from a backup that is interrupted no longer leaves half a vault that passes
+  for the whole one. `vault.json` is copied last, a failed restore is removed again, and
+  one cut off by closing the app is removed by the next restore. Before, trying again
+  opened the incomplete vault, which was not linked to its backup.
+- A restore fails when a file did not arrive whole.
+
 ## 2.1.1 - 2026-12-30
 
 - The copy of `manifest.enc` in `.lox-copies/` is written after every save. Before, it

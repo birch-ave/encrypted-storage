@@ -550,6 +550,13 @@ Random DEK, new ECDSA owner key pair, random vault `id` and `keyId`; one owner
 slot from the passphrase, signed; `metaSig` over the descriptive fields; write
 `vault.json` and an empty `docs/`; pin the owner key.
 
+### Restoring from a backup
+
+The documents are copied first, then the indexes, and `vault.json` last. Until it is
+there the folder is not a vault, so a restore that was cut off is never opened as one. The
+next restore removes what it left, unless the folder holds `vault.json` or
+`.lox-copies/`.
+
 ### Deleting a vault
 
 Only the files in the [folder layout](#folder-layout) are removed, with their sync

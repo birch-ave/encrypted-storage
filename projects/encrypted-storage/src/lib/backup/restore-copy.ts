@@ -7,9 +7,18 @@ import { isExternalSyncArtifact } from '../sync/external-sync';
 /** Writes one restored file into the vault. Supplied by `VaultService`, which owns vault writes. */
 export type RestoreWrite = (handle: FileSystemFileHandle, data: ArrayBuffer) => Promise<void>;
 
+/** Where an entry at the top of a vault comes in the copy: folders, files, `vault.json`. */
+function copyOrder(name: string, entry: FileSystemHandle): number {
+  if (entry.kind === 'directory') return 0;
+  return name === 'vault.json' ? 2 : 1;
+}
+
 /**
  * Copies a backup into a new local vault and returns the manifest entries that
  * describe the result.
+ *
+ * Documents go first, then the indexes, and `vault.json` last. A folder without
+ * it is no vault, so one that was only half copied is never taken for one.
  *
  * A restore leaves both sides identical, and this is the one moment every
  * file's bytes are already in hand. Recording hash, size and both mtimes here
@@ -30,7 +39,11 @@ export async function copyBackupIntoVault(
 ): Promise<Record<string, BackupFileEntry>> {
   const entries: Record<string, BackupFileEntry> = {};
 
-  for await (const [name, entry] of src as any) {
+  const listing: [name: string, entry: FileSystemHandle][] = [];
+  for await (const listed of src as any) listing.push(listed);
+  if (!prefix) listing.sort(([a, x], [b, y]) => copyOrder(a, x) - copyOrder(b, y));
+
+  for (const [name, entry] of listing) {
     // The backup's listing is not the app's own data: whoever can write to the
     // folder chooses these names. One that is not a plain entry name
     // (`../other-vault/vault.json`) would be written wherever it points on a
@@ -64,6 +77,9 @@ export async function copyBackupIntoVault(
     // Resolved afresh: a handle that was just written through may answer from
     // what it cached at write time rather than from what is now on disk.
     const primaryInfo = await readFileInfo(await dst.getFileHandle(name, { create: false }));
+    if (primaryInfo.size !== data.byteLength) {
+      throw new Error(`"${path}" was not written completely`);
+    }
 
     entries[path] = {
       baseSha256: await sha256Hex(data),

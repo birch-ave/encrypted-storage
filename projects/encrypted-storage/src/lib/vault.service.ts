@@ -21,6 +21,7 @@ import {
   StorageLocation,
   StorageProvider,
   StoredTokenUnusableError,
+  StoredVaultLookup,
   VaultFolder,
   VaultListing,
 } from './storage/storage-provider';
@@ -38,6 +39,7 @@ import {
   saveIndexCopy,
   saveVaultInfoCopy,
   setAside,
+  VAULT_COPIES_DIR,
 } from './recovery/vault-copies';
 import { SyncConflictHealer } from './sync/sync-conflict-healer';
 import { isExternalSyncArtifact } from './sync/external-sync';
@@ -109,6 +111,9 @@ const OWNER_KEY_PREFIX = 'owner-key:';
 
 /** IDB key of the recipient keys this device made for join requests. */
 const RECIPIENT_KEYS_KEY = 'recipient-keys';
+
+/** The folders (`ProviderConfig[]`) that restores are being copied into. */
+const RESTORES_KEY = 'restores-in-progress';
 
 /** A recipient slot as the owner's invite list shows it: with the check code of its key. */
 export type InviteView = RecipientKeySlot & { checkCode?: string };
@@ -1386,7 +1391,8 @@ export class VaultService {
    * same fingerprint already exists, so the caller can confirm and open the
    * existing copy instead of creating a second one.
    *
-   * Throws if the picked source isn't a valid vault directory.
+   * Throws if the picked source isn't a valid vault directory, or when the copy
+   * fails. Nothing of it stays on the device then, and it can be tried again.
    */
   async restoreFromBackup(type: string, options?: ConnectOptions): Promise<RestoreResult> {
     const backupProvider = this.#storage.get(type);
@@ -1439,6 +1445,8 @@ export class VaultService {
       throw new Error('dox.app.login.connect.error-not-a-vault');
     }
 
+    await this.#clearInterruptedRestores();
+
     const existing = await this.#findVaultByFingerprint(backupInfo);
     if (existing) {
       await this.#takeNewerSlots(existing.handle, backupInfo);
@@ -1447,15 +1455,36 @@ export class VaultService {
 
     const primary = this.#storage.getPrimaryProvider();
     const localDir = await primary.connect({ name: backupInfo.name });
+    const localConfig = primary.serialize(localDir);
+    const backup: VaultBackup = { providerType: type, providerConfig: backupProvider.serialize(backupDir) };
+    // Noted down first, so that what is left when the app is closed can be found.
+    await this.#noteRestore(primary, localConfig, true);
+    try {
+      // Raw writes: copying a vault in is how a *new* vault arrives on this
+      // device, so it must not be judged against the role of whatever is open now.
+      const copied = await copyBackupIntoVault(backupDir, localDir, (handle, data) =>
+        this.#writeBinaryRaw(handle, [data]),
+      );
+      // Both sides are identical right now; say so, or the vault opens as "never
+      // backed up" and the first run re-downloads all of it to learn otherwise.
+      await this.#backup.seedManifest(vaultIdOf(backupInfo), type, copied);
 
-    // Raw writes: copying a vault in is how a *new* vault arrives on this
-    // device, so it must not be judged against the role of whatever is open now.
-    const copied = await copyBackupIntoVault(backupDir, localDir, (handle, data) =>
-      this.#writeBinaryRaw(handle, [data]),
-    );
-    // Both sides are identical right now; say so, or the vault opens as "never
-    // backed up" and the first run re-downloads all of it to learn otherwise.
-    await this.#backup.seedManifest(vaultIdOf(backupInfo), type, copied);
+      const idbVaults = (await this.#kv.get<IDBVault[]>(this.#IDB_VAULT_KEY)) || [];
+      idbVaults.push({ providerType: primary.type, providerConfig: localConfig, backups: [backup] });
+      await this.#kv.set<IDBVault[]>(this.#IDB_VAULT_KEY, idbVaults);
+    } catch (e) {
+      // The backup still has everything. What cannot be removed now stays noted.
+      try {
+        await this.#deleteVaultFolder(localDir, primary);
+        await this.#noteRestore(primary, localConfig, false);
+      } catch (cleanup) {
+        console.warn('[VaultService] Could not remove an unfinished restore:', cleanup);
+      }
+      throw e;
+    }
+    await this.#noteRestore(primary, localConfig, false).catch((e) => {
+      console.warn('[VaultService] Could not note the restore as finished:', e);
+    });
 
     const initialized = await this.#hasVaultJson(localDir);
     const info = initialized ? await this.readVaultInfo(localDir) : null;
@@ -1465,18 +1494,72 @@ export class VaultService {
       type: (info?.type as VaultType) ?? 'dox',
     });
 
-    const backup: VaultBackup = { providerType: type, providerConfig: backupProvider.serialize(backupDir) };
-    const idbVaults = (await this.#kv.get<IDBVault[]>(this.#IDB_VAULT_KEY)) || [];
-    idbVaults.push({
-      providerType: primary.type,
-      providerConfig: primary.serialize(localDir),
-      backups: [backup],
-    });
-    await this.#kv.set<IDBVault[]>(this.#IDB_VAULT_KEY, idbVaults);
     const tokenKey = this.#getBackupTokenKey(backup);
     const sessionToken = this.#tokenProvider(type)?.sessionRefreshToken;
     if (tokenKey && sessionToken) this.#restoredTokens.set(`${type}:${tokenKey}`, sessionToken);
     return { kind: 'restored', name: backupInfo.name };
+  }
+
+  /** Notes that a restore into the folder `config` names has started, or ended. */
+  async #noteRestore(
+    provider: StorageProvider,
+    config: Record<string, unknown>,
+    started: boolean,
+  ): Promise<void> {
+    const noted = (await this.#kv.get<Record<string, unknown>[]>(RESTORES_KEY)) ?? [];
+    const others = noted.filter((c) => !provider.isSameVault(c, config));
+    await this.#kv.set(RESTORES_KEY, started ? [...others, config] : others);
+  }
+
+  /**
+   * Removes what restores left behind when the app was closed in the middle of
+   * one. The backup they came from still has everything.
+   *
+   * Only a folder that never became a vault: `vault.json` is copied last, and
+   * opening a vault makes `.lox-copies`. Either of them means the restore did
+   * finish, and that a `vault.json` missing now was lost since. Best effort: a
+   * folder that cannot be looked at stays noted for the next time.
+   */
+  async #clearInterruptedRestores(): Promise<void> {
+    const provider = this.#storage.getPrimaryProvider();
+    const noted = (await this.#kv.get<Record<string, unknown>[]>(RESTORES_KEY)) ?? [];
+    for (const config of noted) {
+      try {
+        const found = await this.#lookupFolder(provider, config);
+        if (found.status === 'unreachable') continue;
+        if (found.status === 'found' && !(await this.#becameVault(found.handle))) {
+          await this.#deleteVaultFolder(found.handle, provider);
+        }
+        await this.#noteRestore(provider, config, false);
+      } catch (e) {
+        console.warn('[VaultService] Could not remove an unfinished restore:', e);
+      }
+    }
+  }
+
+  async #lookupFolder(
+    provider: StorageProvider,
+    config: Record<string, unknown>,
+  ): Promise<StoredVaultLookup> {
+    if (provider.lookup) return provider.lookup(config);
+    try {
+      return { status: 'found', handle: await provider.restore(config) };
+    } catch (e) {
+      if (isNotFoundError(e)) return { status: 'gone' };
+      throw e;
+    }
+  }
+
+  /**
+   * Whether a restore into `dir` got as far as `vault.json`. Creating the file
+   * leaves an empty one for a moment, which does not count; one with anything in
+   * it does, readable or not. Throws when it cannot be looked at.
+   */
+  async #becameVault(dir: FileSystemDirectoryHandle): Promise<boolean> {
+    const names = await entryNames(dir);
+    if (names.includes(VAULT_COPIES_DIR)) return true;
+    if (!names.includes('vault.json')) return false;
+    return (await (await dir.getFileHandle('vault.json', { create: false })).getFile()).size > 0;
   }
 
   /** Finds an existing local vault that is the given backup's vault (by id; see `vaultIdOf`). */
