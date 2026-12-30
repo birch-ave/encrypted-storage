@@ -2,7 +2,7 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
-## Unreleased
+## 2.1.0 - 2026-12-30
 
 - A vault keeps second copies of its key files in `.lox-copies/`: the current
   `vault.json`, and `manifest.enc` for the last seven days it was saved on. A
