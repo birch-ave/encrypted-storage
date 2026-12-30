@@ -1,5 +1,6 @@
-import { CapacitorFilesystemPlugin, createCapacitorFs } from './capacitor-fs';
-import { NativeDirEntry, NativeFs } from './native-fs';
+import { vi } from 'vitest';
+import { CapacitorFilesystemPlugin, CapacitorFsExtras, atomicFileExtras, createCapacitorFs } from './capacitor-fs';
+import { FileTooLargeError, NativeDirEntry, NativeFs, isAlreadyExists, isNotFound } from './native-fs';
 import { NativeDirectoryHandle } from './native-fs-handle';
 import { NativeStorageProvider, toFolderName } from './native-storage.provider';
 import { isExternalSyncArtifact } from '../../../sync/external-sync';
@@ -907,10 +908,25 @@ describe('NativeStorageProvider with a user-chosen location', () => {
       const provider = vaultStore();
       await fs.mkdir({ path: 'LOX', recursive: true });
       fs.stat = async () => {
-        throw new Error('EACCES: permission denied');
+        throw new Error('EIO: i/o error, stat');
       };
       const found = await provider.lookup({ directory: 'DOCUMENTS', path: 'LOX/Papers', vaultId: 'Papers' });
       expect(found).toEqual({ status: 'unreachable' });
+    });
+
+    it('says so when the folder was refused: the user can pick it again', async () => {
+      const provider = vaultStore();
+      for (const error of [
+        new Error('EACCES: permission denied'),
+        // What the desktop shell answers for a folder that is not, or no longer, granted.
+        new Error("Error invoking remote method 'fs:stat': Error: EPERM: no permission for that folder: D:\\Vaults\\Papers"),
+      ]) {
+        fs.stat = async () => {
+          throw error;
+        };
+        const found = await provider.lookup({ directory: 'ABSOLUTE', path: 'D:\\Vaults\\Papers', vaultId: 'Papers' });
+        expect(found).toEqual({ status: 'unreachable', reason: 'permission' });
+      }
     });
 
     it('does not mistake a file for the vault folder', async () => {
@@ -921,3 +937,342 @@ describe('NativeStorageProvider with a user-chosen location', () => {
     });
   });
 });
+
+/** A failure as a backend reports it: Node's words through Electron, or a Capacitor plugin's code. */
+const coded = (message: string, code?: string) => Object.assign(new Error(message), code ? { code } : {});
+const NO_ACCESS = () => coded("EACCES: permission denied, stat 'C:\\Users\\x\\Documents\\LOX\\Papers'");
+
+describe('isNotFound', () => {
+  it('takes the code of a failure that crossed from the Electron main process', () => {
+    const wrap = (m: string) => new Error(`Error invoking remote method 'fs:stat': Error: ${m}`);
+    expect(isNotFound(wrap("ENOENT: no such file or directory, stat 'C:\\LOX\\Papers\\vault.json'"))).toBe(true);
+    expect(isNotFound(wrap("ENOTDIR: not a directory, scandir 'C:\\LOX\\Papers\\vault.json\\x'"))).toBe(true);
+    expect(isNotFound(wrap("EACCES: permission denied, open 'C:\\LOX\\Papers\\vault.json'"))).toBe(false);
+    expect(isNotFound(wrap("EBUSY: resource busy or locked, open 'C:\\LOX\\Papers\\vault.json'"))).toBe(false);
+    expect(isNotFound(wrap('EPERM: no permission for that folder: D:\\Vaults\\Papers'))).toBe(false);
+  });
+
+  it('does not read "not there" out of the name of the vault', () => {
+    const path = 'LOX/File not found - does not exist/vault.json';
+    const busy = new Error(
+      `Error invoking remote method 'fs:stat': Error: EBUSY: resource busy or locked, stat 'C:\\Docs\\${path}'`,
+    );
+    expect(isNotFound(busy, path)).toBe(false);
+    // A backend with words only, which names the path without quoting it.
+    expect(isNotFound(new Error(`Could not open ${path}: permission denied`), path)).toBe(false);
+    expect(isNotFound(new Error(`Could not open ${path}: no such file`), path)).toBe(true);
+    // One that quotes it, asked by a caller that does not know the path.
+    expect(isNotFound(new Error(`Could not open '${path}': permission denied`))).toBe(false);
+  });
+
+  it('goes by the code of a Capacitor plugin, not by its words', () => {
+    const at = "at 'LOX/Papers/vault.json' ";
+    expect(isNotFound(coded(`'stat' failed because file ${at}does not exist.`, 'OS-PLUG-FILE-0008'))).toBe(true);
+    expect(isNotFound(coded('Unable to do file operation, user denied permission request.', 'OS-PLUG-FILE-0007'))).toBe(
+      false,
+    );
+    expect(isNotFound(coded('No such file or directory', 'ENOENT'))).toBe(true);
+    expect(isNotFound(coded('Permission denied', 'EACCES'))).toBe(false);
+    // "Something else went wrong" has the cause in its words only.
+    const other = (cause: string) => coded(`'readFile' failed with: ${cause}`, 'OS-PLUG-FILE-0013');
+    expect(isNotFound(other('/storage/emulated/0/Documents/x: open failed: ENOENT (No such file or directory)'))).toBe(true);
+    expect(isNotFound(other('/storage/emulated/0/Documents/x: open failed: EACCES (Permission denied)'))).toBe(false);
+  });
+
+  it('knows the error the handles themselves throw', () => {
+    expect(isNotFound(new DOMException('gone', 'NotFoundError'))).toBe(true);
+    expect(isNotFound(new DOMException('no', 'NotAllowedError'))).toBe(false);
+  });
+
+  it('tells "already there" from any other failure to create a folder', () => {
+    expect(isAlreadyExists(coded("Directory at 'LOX/Papers' already exists, cannot be overwritten.", 'OS-PLUG-FILE-0010'))).toBe(true);
+    expect(isAlreadyExists(new Error("EEXIST: file already exists, mkdir 'C:\\LOX\\Papers'"))).toBe(true);
+    expect(isAlreadyExists(new Error("EACCES: permission denied, mkdir 'C:\\LOX\\already exists'"))).toBe(false);
+    expect(isAlreadyExists(coded('Missing parent directory', 'OS-PLUG-FILE-0011'))).toBe(false);
+  });
+});
+
+describe('a file that could not be looked at', () => {
+  let fs: FakeNativeFs;
+
+  beforeEach(async () => {
+    fs = new FakeNativeFs();
+    await fs.mkdir({ path: 'vaults/v1', recursive: true });
+    await fs.writeFile({ path: 'vaults/v1/vault.json', data: enc('{"keys":[]}') });
+  });
+
+  it('is not created over: getFileHandle with create throws and writes nothing', async () => {
+    fs.stat = async () => {
+      throw NO_ACCESS();
+    };
+    const writes = vi.spyOn(fs, 'writeFile');
+
+    await expect(root(fs).getFileHandle('vault.json', { create: true })).rejects.toThrow(/EACCES/);
+
+    expect(writes).not.toHaveBeenCalled();
+    expect(dec(stored(fs, 'vaults/v1/vault.json'))).toBe('{"keys":[]}');
+  });
+
+  it('is not taken for a missing folder either', async () => {
+    fs.stat = async () => {
+      throw NO_ACCESS();
+    };
+    const mkdir = vi.spyOn(fs, 'mkdir');
+    await expect(root(fs).getDirectoryHandle('docs', { create: true })).rejects.toThrow(/EACCES/);
+    expect(mkdir).not.toHaveBeenCalled();
+  });
+
+  it('never gets a file where a folder of that name is', async () => {
+    await fs.mkdir({ path: 'vaults/v1/docs', recursive: true });
+    const writes = vi.spyOn(fs, 'writeFile');
+    await expect(root(fs).getFileHandle('docs', { create: true })).rejects.toMatchObject({ name: 'NotFoundError' });
+    expect(writes).not.toHaveBeenCalled();
+    expect(fs.dirs.has('vaults/v1/docs')).toBe(true);
+  });
+
+  it('is not overwritten by a write that asked to keep what is there', async () => {
+    const handle = await root(fs).getFileHandle('vault.json');
+    fs.readFile = async () => {
+      throw new Error("EBUSY: resource busy or locked, open 'vaults/v1/vault.json'");
+    };
+    await expect(handle.createWritable({ keepExistingData: true })).rejects.toThrow(/EBUSY/);
+    expect(dec(stored(fs, 'vaults/v1/vault.json'))).toBe('{"keys":[]}');
+  });
+
+  it('still starts from nothing when the file to keep is really not there', async () => {
+    const handle = await root(fs).getFileHandle('vault.json');
+    fs.files.delete('vaults/v1/vault.json');
+    const w = await handle.createWritable({ keepExistingData: true });
+    await w.write('new');
+    await w.close();
+    expect(dec(stored(fs, 'vaults/v1/vault.json'))).toBe('new');
+  });
+});
+
+describe('NativeStorageProvider when the folder could not be looked at', () => {
+  let fs: FakeNativeFs;
+
+  beforeEach(async () => {
+    fs = new FakeNativeFs();
+    await fs.mkdir({ path: 'vaults/Papers', recursive: true });
+    await fs.writeFile({ path: 'vaults/Papers/vault.json', data: enc('{"version":4}') });
+  });
+
+  it('does not hand out the name of a folder it could not look at', async () => {
+    fs.stat = async () => {
+      throw NO_ACCESS();
+    };
+    // Before, "Papers" counted as free and a restore was copied into the vault there.
+    await expect(new NativeStorageProvider(fs).connect({ name: 'Papers' })).rejects.toThrow(/EACCES/);
+  });
+
+  it('gives a second vault of the same name its own folder', async () => {
+    const handle = await new NativeStorageProvider(fs).connect({ name: 'Papers' });
+    expect(handle.name).toBe('Papers-2');
+  });
+
+  it('fails to connect when the folder cannot be created', async () => {
+    fs.mkdir = async () => {
+      throw new Error("EACCES: permission denied, mkdir 'vaults/New'");
+    };
+    await expect(new NativeStorageProvider(fs).connect({ name: 'New' })).rejects.toThrow(/EACCES/);
+  });
+
+  it('opens a folder that is already there, however the backend says so', async () => {
+    for (const error of [
+      coded("Directory at 'vaults/Papers' already exists, cannot be overwritten.", 'OS-PLUG-FILE-0010'),
+      new Error('Unable to create directory, file exists'),
+    ]) {
+      fs.mkdir = async () => {
+        throw error;
+      };
+      const handle = await new NativeStorageProvider(fs).connect({ folderId: 'Papers' });
+      expect(handle.name).toBe('Papers');
+    }
+  });
+
+  it('restore creates a folder only when it is certainly not there', async () => {
+    const provider = new NativeStorageProvider(fs);
+    const mkdir = vi.spyOn(fs, 'mkdir');
+
+    await provider.restore({ path: 'vaults/Papers', vaultId: 'Papers' });
+    expect(mkdir).not.toHaveBeenCalled();
+
+    const stat = fs.stat.bind(fs);
+    fs.stat = async () => {
+      throw NO_ACCESS();
+    };
+    const handle = await provider.restore({ path: 'vaults/Papers', vaultId: 'Papers' });
+    expect(mkdir).not.toHaveBeenCalled();
+    // The handle says why when it is read.
+    await expect(handle.getFileHandle('vault.json')).rejects.toThrow(/EACCES/);
+
+    fs.stat = stat;
+    await provider.restore({ path: 'vaults/Fresh', vaultId: 'Fresh' });
+    expect(fs.dirs.has('vaults/Fresh')).toBe(true);
+  });
+
+  it('listVaults throws when the root is there but cannot be listed', async () => {
+    fs.readdir = async () => {
+      throw new Error("EACCES: permission denied, scandir 'vaults'");
+    };
+    await expect(new NativeStorageProvider(fs).listVaults()).rejects.toThrow(/EACCES/);
+  });
+
+  it('listVaults lists the other vaults when the vault.json of one cannot be read', async () => {
+    await fs.mkdir({ path: 'vaults/Locked', recursive: true });
+    await fs.writeFile({ path: 'vaults/Locked/vault.json', data: enc('{}') });
+    await fs.writeFile({
+      path: 'vaults/Papers/vault.json',
+      data: enc(JSON.stringify({ version: 4, id: 'i', keyId: 'k', name: 'Papers', ownerKey: {}, keys: [] })),
+    });
+    const read = fs.readFile.bind(fs);
+    fs.readFile = async (o) => {
+      if (o.path.startsWith('vaults/Locked/')) throw new Error("EACCES: permission denied, open 'x'");
+      return read(o);
+    };
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const vaults = await new NativeStorageProvider(fs).listVaults();
+
+    expect(vaults.map((v) => v.id)).toEqual(['Papers']);
+    expect(warn).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
+  });
+});
+
+describe("createCapacitorFs with the shell's own plugin", () => {
+  let plugin: FakeCapacitorPlugin;
+
+  beforeEach(async () => {
+    plugin = new FakeCapacitorPlugin();
+    await plugin.mkdir({ path: 'LOX/Papers', recursive: true });
+    await plugin.inner.writeFile({ path: 'LOX/Papers/vault.json', data: enc('{}') });
+  });
+
+  /** The Android plugin as it is: no access reads as "does not exist" and as an empty folder. */
+  function withoutAccess(): void {
+    plugin.stat = async (o) => {
+      throw coded(`'stat' failed because file at '${o.path}' does not exist.`, 'OS-PLUG-FILE-0008');
+    };
+    plugin.readdir = async () => ({ files: [] });
+  }
+
+  const honest = (): CapacitorFsExtras => ({
+    stat: async () => {
+      throw coded('Permission denied', 'EACCES');
+    },
+    list: async () => {
+      throw coded('Permission denied', 'EACCES');
+    },
+  });
+
+  it('takes a file it has no access to for missing without it, which is the bug', async () => {
+    withoutAccess();
+    const dir = new NativeDirectoryHandle(createCapacitorFs(plugin), 'DOCUMENTS', 'LOX/Papers', 'Papers');
+    await expect(dir.getFileHandle('vault.json')).rejects.toMatchObject({ name: 'NotFoundError' });
+    const names: string[] = [];
+    for await (const name of dir.keys()) names.push(name);
+    expect(names).toEqual([]);
+  });
+
+  it('says so with it: neither missing nor an empty folder', async () => {
+    withoutAccess();
+    const fs = createCapacitorFs(plugin, honest());
+    const dir = new NativeDirectoryHandle(fs, 'DOCUMENTS', 'LOX/Papers', 'Papers');
+
+    await expect(dir.getFileHandle('vault.json')).rejects.toMatchObject({ code: 'EACCES' });
+    await expect(dir.getFileHandle('vault.json', { create: true })).rejects.toMatchObject({ code: 'EACCES' });
+    await expect(dir.keys().next()).rejects.toMatchObject({ code: 'EACCES' });
+    // Nothing was put in the place of the file that could not be looked at.
+    expect(dec(stored(plugin.inner, 'LOX/Papers/vault.json'))).toBe('{}');
+    expect([...plugin.inner.files.keys()]).toEqual(['LOX/Papers/vault.json']);
+  });
+
+  it('still creates a file that is certainly not there', async () => {
+    const extras: CapacitorFsExtras = {
+      stat: async (o) => {
+        try {
+          return await plugin.inner.stat(o);
+        } catch {
+          throw coded('No such file or directory', 'ENOENT');
+        }
+      },
+      list: (o) => plugin.inner.readdir(o),
+    };
+    const dir = new NativeDirectoryHandle(createCapacitorFs(plugin, extras), 'DOCUMENTS', 'LOX/Papers', 'Papers');
+    await writeText(dir, 'manifest.enc', 'index');
+    expect(dec(stored(plugin.inner, 'LOX/Papers/manifest.enc'))).toBe('index');
+  });
+
+  it('does without a method the installed plugin does not have yet, and asks only once', async () => {
+    const stat = vi.fn(async () => {
+      throw coded('"AtomicFile.stat()" is not implemented on android', 'UNIMPLEMENTED');
+    });
+    const list = vi.fn(async () => {
+      throw coded('"AtomicFile.list()" is not implemented on android', 'UNIMPLEMENTED');
+    });
+    const fs = createCapacitorFs(plugin, { stat, list });
+
+    expect((await fs.stat({ path: 'LOX/Papers/vault.json', directory: 'DOCUMENTS' })).type).toBe('file');
+    expect((await fs.stat({ path: 'LOX/Papers', directory: 'DOCUMENTS' })).type).toBe('directory');
+    expect((await fs.readdir({ path: 'LOX/Papers', directory: 'DOCUMENTS' })).files.map((f) => f.name)).toEqual([
+      'vault.json',
+    ]);
+    await fs.readdir({ path: 'LOX/Papers', directory: 'DOCUMENTS' });
+    expect(stat).toHaveBeenCalledTimes(1);
+    expect(list).toHaveBeenCalledTimes(1);
+  });
+
+  it('asks the Capacitor plugin about a folder the shell does not map', async () => {
+    const extras = honest();
+    const fs = createCapacitorFs(plugin, extras);
+    expect((await fs.stat({ path: 'LOX/Papers/vault.json', directory: 'EXTERNAL' })).type).toBe('file');
+    expect((await fs.stat({ path: 'LOX/Papers/vault.json' })).type).toBe('file');
+  });
+
+  it('passes every part of an AtomicFile plugin on', async () => {
+    const calls: string[] = [];
+    const extras = atomicFileExtras({
+      replace: async () => void calls.push('replace'),
+      stat: async () => (calls.push('stat'), { type: 'file', size: 1 }),
+      list: async () => (calls.push('list'), { files: [] }),
+      limits: async () => (calls.push('limits'), { maxMemory: 1024 }),
+    });
+    const fs = createCapacitorFs(plugin, extras);
+    await fs.stat({ path: 'LOX/Papers/vault.json', directory: 'DOCUMENTS' });
+    await fs.readdir({ path: 'LOX/Papers', directory: 'DOCUMENTS' });
+    await fs.writeFile({ path: 'LOX/Papers/a.bin', directory: 'DOCUMENTS', data: enc('a') });
+    expect(calls).toEqual(['stat', 'list', 'limits', 'replace']);
+  });
+
+  it('refuses a file the native side has no memory for, before anything is written', async () => {
+    const replace = vi.fn(async () => {});
+    const fs = createCapacitorFs(plugin, { replace, limits: async () => ({ maxMemory: 40 }) });
+    const writes = vi.spyOn(plugin, 'writeFile');
+
+    const tooLarge = fs.writeFile({ path: 'LOX/Papers/vault.json', directory: 'DOCUMENTS', data: new Uint8Array(11) });
+
+    await expect(tooLarge).rejects.toBeInstanceOf(FileTooLargeError);
+    await expect(tooLarge).rejects.toMatchObject({ name: 'FileTooLargeError', size: 11, limit: 10 });
+    expect(writes).not.toHaveBeenCalled();
+    expect(replace).not.toHaveBeenCalled();
+    expect(dec(stored(plugin.inner, 'LOX/Papers/vault.json'))).toBe('{}');
+    expect([...plugin.inner.files.keys()]).toEqual(['LOX/Papers/vault.json']);
+
+    // One that fits still goes through.
+    await fs.writeFile({ path: 'LOX/Papers/vault.json', directory: 'DOCUMENTS', data: enc('0123456789') });
+    expect(writes).toHaveBeenCalledTimes(1);
+  });
+
+  it('writes as before when the shell cannot say how much memory it has', async () => {
+    const fs = createCapacitorFs(plugin, {
+      limits: async () => {
+        throw coded('"AtomicFile.limits()" is not implemented on android', 'UNIMPLEMENTED');
+      },
+    });
+    await fs.writeFile({ path: 'LOX/Papers/big.bin', directory: 'DOCUMENTS', data: new Uint8Array(4096) });
+    expect(stored(plugin.inner, 'LOX/Papers/big.bin').byteLength).toBe(4096);
+  });
+});
+

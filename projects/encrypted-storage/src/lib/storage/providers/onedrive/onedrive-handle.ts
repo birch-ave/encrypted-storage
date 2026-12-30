@@ -183,7 +183,7 @@ export class OneDriveFileHandle {
 
   async getFile(): Promise<File> {
     if (this.#pending) return new File([], this.name, { lastModified: 0 });
-    const buffer = await this.#api.downloadFile(this._fileId);
+    const buffer = await this.#api.downloadFile(this._fileId, this.#info?.size);
     // Carry the server mtime onto the File — see the matching note in dropbox-handle.ts.
     const lastModified = this.#info?.lastModified ?? Date.now();
     return new File([buffer], this.name, { lastModified });

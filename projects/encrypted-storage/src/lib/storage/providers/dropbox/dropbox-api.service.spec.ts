@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { requestTimeoutMs, UNKNOWN_DOWNLOAD_TIMEOUT_MS } from '../request-timeout';
 import { DropboxApiError, DropboxApiService } from './dropbox-api.service';
 
 interface Call {
@@ -6,6 +7,7 @@ interface Call {
   auth: string | null;
   apiArg: unknown;
   size: number | null;
+  signal: AbortSignal | null | undefined;
 }
 
 /** Records every request and answers from a queue; the last answer repeats. */
@@ -19,6 +21,7 @@ function stubFetch(responses: (() => Response)[]): Call[] {
       auth: headers.get('Authorization'),
       apiArg: arg ? JSON.parse(arg) : null,
       size: init.body instanceof Blob ? init.body.size : null,
+      signal: init.signal,
     });
     const next = responses.length > 1 ? responses.shift()! : responses[0];
     return next();
@@ -42,6 +45,7 @@ describe('DropboxApiService', () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
+    vi.restoreAllMocks();
   });
 
   async function settle<T>(p: Promise<T>): Promise<T> {
@@ -112,6 +116,46 @@ describe('DropboxApiService', () => {
       await expect(api.getMetadata('/v/a')).rejects.toMatchObject({ status: 401 });
       expect(refresh).toHaveBeenCalledTimes(1);
       expect(calls.length).toBe(2);
+    });
+  });
+
+  describe('a request that hangs', () => {
+    const MB = 1024 * 1024;
+
+    it('gives every request a time limit sized to what it carries', async () => {
+      if (typeof AbortSignal.timeout !== 'function') return;
+      const limit = vi.spyOn(AbortSignal, 'timeout');
+      const calls = stubFetch([ok({ name: 'f' })]);
+
+      await api.uploadFile('/v/f', new Blob([new Uint8Array(4 * MB)]));
+      await api.downloadFile('/v/f', 64 * MB);
+      await api.downloadFile('/v/f');
+
+      for (const call of calls) expect(call.signal).toBeInstanceOf(AbortSignal);
+      expect(limit.mock.calls.map(([ms]) => ms)).toEqual([
+        requestTimeoutMs(4 * MB),
+        requestTimeoutMs(64 * MB),
+        UNKNOWN_DOWNLOAD_TIMEOUT_MS,
+      ]);
+    });
+
+    it('sets a new limit for every attempt', async () => {
+      if (typeof AbortSignal.timeout !== 'function') return;
+      const calls = stubFetch([status(503), ok()]);
+
+      await settle(api.getMetadata('/v/a'));
+
+      expect(calls[0].signal).toBeInstanceOf(AbortSignal);
+      expect(calls[1].signal).toBeInstanceOf(AbortSignal);
+      expect(calls[1].signal).not.toBe(calls[0].signal);
+    });
+
+    it('ends in an error', async () => {
+      vi.stubGlobal('fetch', async () => {
+        throw new DOMException('The operation timed out.', 'TimeoutError');
+      });
+
+      await expect(api.getMetadata('/v/a')).rejects.toMatchObject({ name: 'TimeoutError' });
     });
   });
 

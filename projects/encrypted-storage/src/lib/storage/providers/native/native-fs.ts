@@ -91,15 +91,97 @@ export function joinPath(base: string, name: string): string {
   return `${base.replace(/\/+$/, '')}/${name}`;
 }
 
-export function isNotFound(err: unknown): boolean {
-  const msg = String((err as { message?: string })?.message ?? err ?? '').toLowerCase();
+/** What `@capacitor/filesystem` rejects with for a path that is not there, and for a folder that is. */
+const CAPACITOR_NOT_FOUND = 'OS-PLUG-FILE-0008';
+const CAPACITOR_ALREADY_EXISTS = 'OS-PLUG-FILE-0010';
+const CAPACITOR_PERMISSION_DENIED = 'OS-PLUG-FILE-0007';
+/** Its code for "something else went wrong": the cause is only in the words that follow. */
+const CAPACITOR_OTHER = 'OS-PLUG-FILE-0013';
+
+/**
+ * The code a backend gave for a failure, or null when it only gave words.
+ *
+ * A Capacitor plugin rejects with `code`. Electron loses everything but the
+ * message on the way from the main process, and Node starts that with the code
+ * (`ENOENT: no such file or directory, stat 'C:\…'`), so the first code in the
+ * message is taken: it stands before the path, which could spell one too.
+ */
+function errorCode(err: unknown): string | null {
+  const code = (err as { code?: unknown } | null)?.code;
+  if (typeof code === 'string' && code) return code;
+  const message = String((err as { message?: unknown } | null)?.message ?? err ?? '');
+  return /(?:^|[\s:])(E[A-Z][A-Z0-9]{2,}):/.exec(message)?.[1] ?? null;
+}
+
+/** The message of a failure without anything it quotes, and without `path`: both are the user's words. */
+function wordsOf(err: unknown, path?: string): string {
+  let message = String((err as { message?: unknown } | null)?.message ?? err ?? '');
+  if (path) message = message.split(path).join(' ');
+  return message.replace(/'[^']*'|"[^"]*"/g, ' ').toLowerCase();
+}
+
+/**
+ * True only when the backend said the path is not there. "Could not look" (no
+ * permission, a file that is busy, a drive that failed) is false: whoever takes
+ * that for a missing file writes a new one over it.
+ *
+ * Decided from the backend's code where it gives one. A backend that only has
+ * words is taken at them, minus the path, since a vault can be named "not found".
+ *
+ * @param path - the path that was asked for, when the caller knows it.
+ */
+export function isNotFound(err: unknown, path?: string): boolean {
+  if ((err as { name?: unknown } | null)?.name === 'NotFoundError') return true;
+  const code = errorCode(err);
+  // ENOTDIR: a part of the path is a file, so nothing can be below it.
+  if (code === 'ENOENT' || code === 'ENOTDIR' || code === CAPACITOR_NOT_FOUND) return true;
+  if (code && code !== CAPACITOR_OTHER) return false;
+  const words = wordsOf(err, path);
   return (
-    msg.includes('does not exist') ||
-    msg.includes('not exist') ||
-    msg.includes('not found') ||
-    msg.includes('no such file') ||
-    msg.includes('enoent')
+    words.includes('does not exist') ||
+    words.includes('not exist') ||
+    words.includes('not found') ||
+    words.includes('no such file') ||
+    words.includes('enoent')
   );
+}
+
+/** True when the backend refused the path: no permission, or a folder the user has not granted. */
+export function isPermissionDenied(err: unknown): boolean {
+  const code = errorCode(err);
+  return code === 'EPERM' || code === 'EACCES' || code === CAPACITOR_PERMISSION_DENIED;
+}
+
+/** True only when a folder could not be created because it is already there. */
+export function isAlreadyExists(err: unknown, path?: string): boolean {
+  const code = errorCode(err);
+  if (code === 'EEXIST' || code === CAPACITOR_ALREADY_EXISTS) return true;
+  if (code && code !== CAPACITOR_OTHER) return false;
+  const words = wordsOf(err, path);
+  return words.includes('already exist') || words.includes('eexist');
+}
+
+/**
+ * A file the device cannot move in one piece: a native shell that passes whole
+ * files to the WebView has an upper bound. Nothing was written.
+ */
+export class FileTooLargeError extends Error {
+  override readonly name = 'FileTooLargeError';
+
+  /**
+   * @param size - the file's size in bytes.
+   * @param limit - the largest size that can work, when the shell could say.
+   */
+  constructor(
+    readonly size: number,
+    readonly limit?: number,
+  ) {
+    super(
+      limit === undefined
+        ? `A file of ${size} bytes is too large for this device`
+        : `A file of ${size} bytes is too large for this device (at most ${limit})`,
+    );
+  }
 }
 
 export function notFoundError(name: string): DOMException {

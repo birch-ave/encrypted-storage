@@ -121,8 +121,10 @@ export class NativeFileHandle {
     if (options?.keepExistingData) {
       try {
         seed = await this.readBytes();
-      } catch {
-        seed = null;
+      } catch (err) {
+        // Only a file that is not there has nothing to keep. One that could not
+        // be read still holds it, and writing now would replace it with the rest.
+        if (!isNotFound(err, this._path)) throw err;
       }
     }
     return new NativeWritableStream(this.#fs, this.#directory, this._path, seed, info => {
@@ -163,39 +165,50 @@ export class NativeDirectoryHandle {
   async getFileHandle(name: string, options?: { create?: boolean }): Promise<NativeFileHandle> {
     assertValidEntryName(name);
     const path = joinPath(this._path, name);
+    let st: Awaited<ReturnType<NativeFs['stat']>> | null;
     try {
-      const st = await this.#fs.stat({ path, directory: this.#directory });
+      st = await this.#fs.stat({ path, directory: this.#directory });
+    } catch (err) {
+      // Only "not there" may lead to a new file. A file that could not be looked
+      // at is still the vault's, and creating would put an empty one in its place.
+      if (!isNotFound(err, path)) throw err;
+      st = null;
+    }
+    if (st) {
+      // A folder of that name: never created over, whatever the caller asked for.
       if (st.type !== 'file') throw notFoundError(name);
       return new NativeFileHandle(this.#fs, this.#directory, path, name, {
         size: st.size,
         lastModified: st.mtime ?? 0,
       });
-    } catch (err) {
-      if (!isNotFound(err)) throw err;
-      if (!options?.create) throw notFoundError(name);
-      await this.#fs.writeFile({
-        path,
-        directory: this.#directory,
-        data: new Uint8Array(0),
-        recursive: true,
-      });
-      return new NativeFileHandle(this.#fs, this.#directory, path, name, { size: 0, lastModified: Date.now() });
     }
+    if (!options?.create) throw notFoundError(name);
+    await this.#fs.writeFile({
+      path,
+      directory: this.#directory,
+      data: new Uint8Array(0),
+      recursive: true,
+    });
+    return new NativeFileHandle(this.#fs, this.#directory, path, name, { size: 0, lastModified: Date.now() });
   }
 
   async getDirectoryHandle(name: string, options?: { create?: boolean }): Promise<NativeDirectoryHandle> {
     assertValidEntryName(name);
     const path = joinPath(this._path, name);
+    let st: Awaited<ReturnType<NativeFs['stat']>> | null;
     try {
-      const st = await this.#fs.stat({ path, directory: this.#directory });
+      st = await this.#fs.stat({ path, directory: this.#directory });
+    } catch (err) {
+      if (!isNotFound(err, path)) throw err;
+      st = null;
+    }
+    if (st) {
       if (st.type !== 'directory') throw notFoundError(name);
       return new NativeDirectoryHandle(this.#fs, this.#directory, path, name);
-    } catch (err) {
-      if (!isNotFound(err)) throw err;
-      if (!options?.create) throw notFoundError(name);
-      await this.#fs.mkdir({ path, directory: this.#directory, recursive: true });
-      return new NativeDirectoryHandle(this.#fs, this.#directory, path, name);
     }
+    if (!options?.create) throw notFoundError(name);
+    await this.#fs.mkdir({ path, directory: this.#directory, recursive: true });
+    return new NativeDirectoryHandle(this.#fs, this.#directory, path, name);
   }
 
   async removeEntry(name: string, options?: { recursive?: boolean }): Promise<void> {
@@ -205,7 +218,7 @@ export class NativeDirectoryHandle {
     try {
       type = (await this.#fs.stat({ path, directory: this.#directory })).type;
     } catch (err) {
-      if (isNotFound(err)) throw notFoundError(name);
+      if (isNotFound(err, path)) throw notFoundError(name);
       throw err;
     }
     if (type === 'directory') {

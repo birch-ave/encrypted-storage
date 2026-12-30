@@ -1,6 +1,6 @@
 import { ConnectOptions, ProviderConfig, StorageProvider, VaultFolder, StoredTokenUnusableError } from '../../storage-provider';
 import { VaultShare } from '../../sharing.types';
-import { DriveFile, DrivePermission, driveQueryString, GDriveApiService } from './gdrive-api.service';
+import { DriveFile, DrivePermission, driveQueryString, GDriveApiService, pickTwin } from './gdrive-api.service';
 import { GDriveAuthService } from './gdrive-auth.service';
 import { GDriveTokenService } from './gdrive-token.service';
 import { GoogleDriveDirectoryHandle } from './gdrive-handle';
@@ -227,9 +227,11 @@ export class GoogleStorageProvider implements StorageProvider {
     const existing = await this.#api.listFiles(
       `name = ${driveQueryString(name)} and 'root' in parents and mimeType = '${FOLDER_MIME}' and trashed = false`,
     );
-    if (existing.length > 0) return existing[0].id;
+    // Of several folders with this name, the one every device and every run settles on.
+    const folder = pickTwin(existing);
+    if (folder) return folder.id;
 
-    const folder = await this.#api.createFolder(name, 'root');
-    return folder.id;
+    const created = await this.#api.createFolder(name, 'root');
+    return created.id;
   }
 }

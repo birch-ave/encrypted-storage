@@ -6,7 +6,13 @@ import { OpfsStorageProvider } from './providers/opfs/opfs-storage.provider';
 import { LocalStorageProvider } from './providers/local/local-storage.provider';
 import { NativeStorageProvider } from './providers/native/native-storage.provider';
 import { NativeFs } from './providers/native/native-fs';
-import { AtomicReplace, CapacitorFilesystemPlugin, createCapacitorFs } from './providers/native/capacitor-fs';
+import {
+  AtomicFilePlugin,
+  CapacitorFilesystemPlugin,
+  CapacitorFsExtras,
+  atomicFileExtras,
+  createCapacitorFs,
+} from './providers/native/capacitor-fs';
 import { electronFs, isElectronFsAvailable } from './providers/native/electron-fs';
 import { GoogleStorageProvider } from './providers/google/google-storage.provider';
 import { GDriveApiService } from './providers/google/gdrive-api.service';
@@ -33,20 +39,21 @@ import { ENABLED_BACKUP_PROVIDERS } from '../provide-encrypted-storage';
  */
 function resolveNativeFs(): NativeFs | null {
   if (Capacitor.getPlatform() !== 'web') {
-    return createCapacitorFs(Filesystem as unknown as CapacitorFilesystemPlugin, resolveAtomicReplace());
+    return createCapacitorFs(Filesystem as unknown as CapacitorFilesystemPlugin, resolveAtomicFile());
   }
   if (isElectronFsAvailable()) return electronFs();
   return null;
 }
 
 /**
- * The replace of an `AtomicFile` plugin, if the app brings one. It is not part of
- * `@capacitor/filesystem`, so an app has to ship it itself.
+ * What an `AtomicFile` plugin adds, if the app brings one: a replace that is one
+ * step, and a `stat` and a listing that say when they could not look. None of it
+ * is part of `@capacitor/filesystem`, so an app has to ship it itself. A method
+ * an older plugin lacks is done without (see `createCapacitorFs`).
  */
-function resolveAtomicReplace(): AtomicReplace | undefined {
+function resolveAtomicFile(): CapacitorFsExtras | undefined {
   if (!Capacitor.isPluginAvailable('AtomicFile')) return undefined;
-  const plugin = registerPlugin<{ replace: AtomicReplace }>('AtomicFile');
-  return options => plugin.replace(options);
+  return atomicFileExtras(registerPlugin<AtomicFilePlugin>('AtomicFile'));
 }
 
 @Injectable({ providedIn: 'root' })

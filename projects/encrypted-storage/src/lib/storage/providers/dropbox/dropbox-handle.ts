@@ -171,7 +171,7 @@ export class DropboxFileHandle {
 
   async getFile(): Promise<File> {
     if (this.#pending) return new File([], this.name, { lastModified: 0 });
-    const buffer = await this.#api.downloadFile(this._filePath);
+    const buffer = await this.#api.downloadFile(this._filePath, this.#info?.size);
     // Carry the server mtime onto the File. Without it the constructor defaults
     // to Date.now(), which can never match the manifest's `backupLastModified` —
     // so every sync would re-hash (and therefore re-download) the whole remote tree.

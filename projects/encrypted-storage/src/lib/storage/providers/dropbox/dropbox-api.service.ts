@@ -1,4 +1,5 @@
 import { Injectable } from '@angular/core';
+import { bodySize, downloadTimeoutMs, requestTimeoutMs, timeoutSignal } from '../request-timeout';
 
 const RPC = 'https://api.dropboxapi.com/2';
 const CONTENT = 'https://content.dropboxapi.com/2';
@@ -118,8 +119,9 @@ export class DropboxApiService {
     return res.json();
   }
 
-  async downloadFile(path: string): Promise<ArrayBuffer> {
-    const res = await this.#content('/files/download', { path });
+  /** @param size - the file's size when known, so that a large download gets the time it needs. */
+  async downloadFile(path: string, size?: number): Promise<ArrayBuffer> {
+    const res = await this.#content('/files/download', { path }, undefined, downloadTimeoutMs(size));
     return res.arrayBuffer();
   }
 
@@ -279,15 +281,24 @@ export class DropboxApiService {
     });
   }
 
-  async #content(endpoint: string, apiArg: Record<string, unknown>, body?: Blob): Promise<Response> {
-    return this.#fetch(`${CONTENT}${endpoint}`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': body ? 'application/octet-stream' : '',
-        'Dropbox-API-Arg': dropboxApiArg(apiArg),
+  async #content(
+    endpoint: string,
+    apiArg: Record<string, unknown>,
+    body?: Blob,
+    timeoutMs?: number,
+  ): Promise<Response> {
+    return this.#fetch(
+      `${CONTENT}${endpoint}`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': body ? 'application/octet-stream' : '',
+          'Dropbox-API-Arg': dropboxApiArg(apiArg),
+        },
+        body: body ?? null,
       },
-      body: body ?? null,
-    });
+      timeoutMs,
+    );
   }
 
   /**
@@ -296,15 +307,22 @@ export class DropboxApiService {
    * `too_many_write_operations` — what a first backup pushing a whole vault in
    * a burst runs into on the namespace write lock) and 5xx. Every body this
    * service sends is a string or a Blob, so resending it is safe.
+   *
+   * Each attempt may take only so long: a connection that hangs then ends in an
+   * error, not in a run that never finishes.
    */
-  async #fetch(url: string, init: RequestInit = {}): Promise<Response> {
+  async #fetch(
+    url: string,
+    init: RequestInit = {},
+    timeoutMs = requestTimeoutMs(bodySize(init.body)),
+  ): Promise<Response> {
     const headers = new Headers(init.headers);
     init.headers = headers;
 
     let refreshed = false;
     for (let attempt = 0; ; attempt++) {
       headers.set('Authorization', `Bearer ${this.#accessToken}`);
-      const res = await fetch(url, init);
+      const res = await fetch(url, { ...init, signal: timeoutSignal(timeoutMs) });
       if (res.ok) return res;
 
       const text = await res.text().catch(() => '');

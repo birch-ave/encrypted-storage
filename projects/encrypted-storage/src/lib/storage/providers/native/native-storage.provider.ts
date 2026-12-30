@@ -7,7 +7,15 @@ import {
   StoredVaultLookup,
   VaultListing,
 } from '../../storage-provider';
-import { ABSOLUTE_DIRECTORY, NativeFs, isNotFound, joinPath, readAsBytes } from './native-fs';
+import {
+  ABSOLUTE_DIRECTORY,
+  NativeFs,
+  isAlreadyExists,
+  isNotFound,
+  isPermissionDenied,
+  joinPath,
+  readAsBytes,
+} from './native-fs';
 import { NativeDirectoryHandle } from './native-fs-handle';
 import { deleteVaultFiles } from '../../vault-deletion';
 
@@ -131,9 +139,7 @@ export class NativeStorageProvider implements StorageProvider {
     const base = parent ?? this.#root;
     const vaultId = options?.folderId ?? (await this.#allocateFolderName(options?.name, base, directory));
     const path = joinPath(base, vaultId);
-    await this.#fs.mkdir({ path, directory, recursive: true }).catch(() => {
-      // Already exists — fine.
-    });
+    await this.#makeFolder(path, directory);
     return this.#handle(path, vaultId, directory);
   }
 
@@ -175,9 +181,10 @@ export class NativeStorageProvider implements StorageProvider {
     const vaultId = config['vaultId'] as string;
     if (!path) throw new Error('Cannot restore native vault: no path in config');
     const directory = this.#directoryOf(config);
-    // Re-create is a no-op if the dir already exists; guards against a first
-    // open on a fresh install where only the parent root exists.
-    await this.#fs.mkdir({ path, directory, recursive: true }).catch(() => {});
+    // Re-created only when it is certainly not there: guards against a first
+    // open on a fresh install where only the parent root exists. A folder that
+    // could not be looked at is left alone; reading from the handle says why.
+    if ((await this.#probe(path, directory)) === 'missing') await this.#makeFolder(path, directory);
     return this.#handle(path, vaultId ?? path.split('/').pop() ?? path, directory);
   }
 
@@ -200,6 +207,7 @@ export class NativeStorageProvider implements StorageProvider {
     if (here === 'directory') {
       return { status: 'found', handle: this.#handle(path, vaultId, directory) };
     }
+    if (here === 'denied') return { status: 'unreachable', reason: 'permission' };
     if (here !== 'missing' || directory === ABSOLUTE_DIRECTORY) return { status: 'unreachable' };
 
     const parent = path.split(PATH_SEPARATOR).slice(0, -1).join('/');
@@ -251,14 +259,20 @@ export class NativeStorageProvider implements StorageProvider {
     });
   }
 
-  /** Lists every directory under the root that holds a valid vault.json. */
+  /**
+   * Lists every directory under the root that holds a valid vault.json.
+   *
+   * Throws when the root is there but could not be listed. "No vaults" would
+   * invite the user to start over next to the ones that are only out of reach.
+   */
   async listVaults(): Promise<VaultListing[]> {
     let entries;
     try {
       entries = (await this.#fs.readdir({ path: this.#root, directory: this.#directory })).files;
-    } catch {
+    } catch (err) {
       // Root doesn't exist yet — no vaults on this device.
-      return [];
+      if (isNotFound(err, this.#root)) return [];
+      throw err;
     }
 
     const vaults: VaultListing[] = [];
@@ -279,8 +293,12 @@ export class NativeStorageProvider implements StorageProvider {
             handle: this.#handle(path, entry.name, this.#directory),
           });
         }
-      } catch {
-        // Not a vault directory — skip.
+      } catch (err) {
+        // Not a vault directory — skip. One whose vault.json could not be read
+        // is skipped too, but that is worth a line: its vault is not gone.
+        if (!(err instanceof SyntaxError) && !isNotFound(err, path)) {
+          console.warn(`[NativeStorageProvider] Could not read vault.json in "${entry.name}":`, err);
+        }
       }
     }
     return vaults;
@@ -418,23 +436,45 @@ export class NativeStorageProvider implements StorageProvider {
   }
 
   /**
-   * What is at `path`: a directory, something else, nothing (`missing`), or
-   * `unknown` when the backend failed for another reason, such as permissions.
+   * What is at `path`: a directory, something else, nothing (`missing`),
+   * `denied` when the backend refused to look, or `unknown` when it failed for
+   * another reason.
    */
-  async #probe(path: string, directory: string): Promise<'directory' | 'file' | 'missing' | 'unknown'> {
+  async #probe(
+    path: string,
+    directory: string,
+  ): Promise<'directory' | 'file' | 'missing' | 'denied' | 'unknown'> {
     try {
       return (await this.#fs.stat({ path, directory })).type;
     } catch (err) {
-      return isNotFound(err) ? 'missing' : 'unknown';
+      if (isNotFound(err, path)) return 'missing';
+      return isPermissionDenied(err) ? 'denied' : 'unknown';
     }
   }
 
+  /**
+   * False only when nothing is at `path`. Throws when it could not look: a name
+   * taken for free then would be handed out again, and a restore would be copied
+   * into the vault that already has it.
+   */
   async #exists(path: string, directory: string): Promise<boolean> {
     try {
       await this.#fs.stat({ path, directory });
       return true;
-    } catch {
-      return false;
+    } catch (err) {
+      if (isNotFound(err, path)) return false;
+      throw err;
+    }
+  }
+
+  /** Creates the folder at `path`. One that is already there is fine; any other failure throws. */
+  async #makeFolder(path: string, directory: string): Promise<void> {
+    try {
+      await this.#fs.mkdir({ path, directory, recursive: true });
+    } catch (err) {
+      // Backends word "already there" differently, so the folder itself is asked.
+      if (isAlreadyExists(err, path) || (await this.#probe(path, directory)) === 'directory') return;
+      throw err;
     }
   }
 

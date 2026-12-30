@@ -1,4 +1,4 @@
-import { NativeFs, bytesToBase64 } from './native-fs';
+import { FileTooLargeError, NativeDirEntry, NativeFs, bytesToBase64 } from './native-fs';
 
 /**
  * The slice of `@capacitor/filesystem`'s plugin surface this adapter drives.
@@ -48,6 +48,62 @@ export interface CapacitorFilesystemPlugin {
 export type AtomicReplace = (options: { from: string; to: string; directory?: string }) => Promise<void>;
 
 /**
+ * What an app's own plugin adds to `@capacitor/filesystem`. Each part is
+ * optional, and one the installed plugin does not have yet is done without.
+ */
+export interface CapacitorFsExtras {
+  replace?: AtomicReplace;
+  /**
+   * `stat` that rejects with `ENOENT` (as `code`) only for a path that is not
+   * there, and with another code when it could not look. The Android plugin's own
+   * says "does not exist" for a file it has no access to.
+   */
+  stat?(options: {
+    path: string;
+    directory?: string;
+  }): Promise<{ type: 'file' | 'directory'; size: number; mtime?: number }>;
+  /**
+   * `readdir` that rejects when the folder could not be listed. The Android
+   * plugin's own answers with an empty list then, which reads as an empty vault.
+   */
+  list?(options: { path: string; directory?: string }): Promise<{ files: NativeDirEntry[] }>;
+  /** `maxMemory`: the most the app's native side may allocate, in bytes. */
+  limits?(): Promise<{ maxMemory?: number }>;
+}
+
+/** An `AtomicFile` plugin as `registerPlugin` hands it out: every method is there to call. */
+export type AtomicFilePlugin = Required<CapacitorFsExtras>;
+
+/** The extras of an app's `AtomicFile` plugin, for {@link createCapacitorFs}. */
+export function atomicFileExtras(plugin: AtomicFilePlugin): CapacitorFsExtras {
+  return {
+    replace: (options) => plugin.replace(options),
+    stat: (options) => plugin.stat(options),
+    list: (options) => plugin.list(options),
+    limits: () => plugin.limits(),
+  };
+}
+
+/** The folders an app's plugin maps as `@capacitor/filesystem` does; any other goes to that one. */
+const OWN_DIRECTORIES = new Set(['DOCUMENTS', 'DATA', 'CACHE']);
+
+/**
+ * How much native memory a write of one byte takes at the very least. A file
+ * crosses to the native side as one base64 string inside one JSON message: the
+ * message, the string taken out of it and the decoded bytes are there together,
+ * 4/3 + 4/3 + 1 times the file. A write above `maxMemory` divided by this
+ * cannot succeed, and failing there ends the whole app, so it is refused before.
+ * What is below is not promised to fit.
+ */
+const WRITE_MEMORY_FACTOR = 4;
+
+/** True for what Capacitor rejects with when the native plugin lacks the method. */
+function isUnimplemented(err: unknown): boolean {
+  const { code, message } = (err ?? {}) as { code?: unknown; message?: unknown };
+  return code === 'UNIMPLEMENTED' || /not implemented/i.test(String(message ?? ''));
+}
+
+/**
  * Adapts `@capacitor/filesystem` to `NativeFs`.
  *
  * The only real work is the byte channel: the plugin moves file contents as
@@ -79,15 +135,68 @@ export type AtomicReplace = (options: { from: string; to: string; directory?: st
  * it as `replace`. Without one, a kill exactly in between leaves no target but a
  * complete temporary, which `VaultService` puts back for `vault.json` and the
  * encrypted index files; a power cut can still leave an incomplete file.
+ *
+ * `stat` and `readdir` go to the shell's own plugin as well when it has them
+ * (see {@link CapacitorFsExtras}): only those tell a file that is not there from
+ * one that could not be looked at.
+ *
+ * @param extra - the shell's replace, or everything its plugin adds.
  */
-export function createCapacitorFs(plugin: CapacitorFilesystemPlugin, replace?: AtomicReplace): NativeFs {
+export function createCapacitorFs(
+  plugin: CapacitorFilesystemPlugin,
+  extra?: AtomicReplace | CapacitorFsExtras,
+): NativeFs {
+  const extras: CapacitorFsExtras = typeof extra === 'function' ? { replace: extra } : (extra ?? {});
+  const { replace } = extras;
   const place = (from: string, to: string, directory?: string): Promise<void> =>
     replace ? replace({ from, to, directory }) : plugin.rename({ from, to, directory, toDirectory: directory });
+
+  // The shell's own method where it has one and knows the folder. An installed
+  // plugin older than this code lacks it: found out once, then not asked again.
+  const lacking = new Set<'stat' | 'list'>();
+  const own = async <T>(
+    name: 'stat' | 'list',
+    options: { path: string; directory?: string },
+    fallback: () => Promise<T>,
+  ): Promise<T> => {
+    const method = extras[name] as ((o: typeof options) => Promise<T>) | undefined;
+    if (!method || lacking.has(name) || !OWN_DIRECTORIES.has(options.directory ?? '')) return fallback();
+    try {
+      return await method(options);
+    } catch (err) {
+      if (!isUnimplemented(err)) throw err;
+      lacking.add(name);
+      return fallback();
+    }
+  };
+  const stat = (options: { path: string; directory?: string }) =>
+    own('stat', options, () => plugin.stat(options));
   const exists = (path: string, directory?: string): Promise<boolean> =>
-    plugin.stat({ path, directory }).then(
+    stat({ path, directory }).then(
       () => true,
       () => false,
     );
+
+  let largest: Promise<number> | null = null;
+  /** The largest file a write can get across, in bytes; see {@link WRITE_MEMORY_FACTOR}. */
+  const largestWrite = (): Promise<number> =>
+    (largest ??= (async () => {
+      try {
+        const maxMemory = (await extras.limits?.())?.maxMemory;
+        return maxMemory && maxMemory > 0 ? Math.floor(maxMemory / WRITE_MEMORY_FACTOR) : Infinity;
+      } catch {
+        return Infinity;
+      }
+    })());
+  const encode = (data: Uint8Array): string => {
+    try {
+      return bytesToBase64(data);
+    } catch (err) {
+      // The WebView has no string that long, or no memory for it.
+      if (err instanceof RangeError) throw new FileTooLargeError(data.byteLength);
+      throw err;
+    }
+  };
 
   let tempCounter = 0;
   const tails = new Map<string, Promise<unknown>>();
@@ -105,17 +214,20 @@ export function createCapacitorFs(plugin: CapacitorFilesystemPlugin, replace?: A
   const fs: NativeFs = {
     mkdir: options => plugin.mkdir(options),
     rmdir: options => plugin.rmdir(options),
-    readdir: options => plugin.readdir(options),
+    readdir: options => own('list', options, () => plugin.readdir(options)),
     readFile: options => serialized(options, () => plugin.readFile(options)),
     writeFile: ({ data, ...rest }) =>
       serialized(rest, async () => {
+        // Before anything is written: the target and the caller's bytes stay as they are.
+        const limit = await largestWrite();
+        if (data.byteLength > limit) throw new FileTooLargeError(data.byteLength, limit);
         const suffix = `.tmp-${Date.now()}-${tempCounter++}`;
         const temp = `${rest.path}${suffix}`;
         const { directory } = rest;
         let uri: string;
         let written = false;
         try {
-          ({ uri } = await plugin.writeFile({ ...rest, path: temp, data: bytesToBase64(data) }));
+          ({ uri } = await plugin.writeFile({ ...rest, path: temp, data: encode(data) }));
           written = true;
           await place(temp, rest.path, directory);
         } catch (err) {
@@ -130,7 +242,7 @@ export function createCapacitorFs(plugin: CapacitorFilesystemPlugin, replace?: A
         return { uri: uri.endsWith(suffix) ? uri.slice(0, -suffix.length) : uri };
       }),
     deleteFile: options => serialized(options, () => plugin.deleteFile(options)),
-    stat: options => serialized(options, () => plugin.stat(options)),
+    stat: options => serialized(options, () => stat(options)),
   };
 
   if (plugin.getUri) {

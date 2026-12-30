@@ -61,13 +61,15 @@ export interface VaultListing {
  *
  * - `found`: the folder is there; the handle addresses it.
  * - `unreachable`: it can't be reached right now, but may come back (a drive
- *   that is unplugged, a grant missing on this run). Keep remembering it.
+ *   that is unplugged, a grant missing on this run). Keep remembering it. With
+ *   `reason: 'permission'` the folder was refused, not missing: the app has lost
+ *   its access to it, and the user gets it back by picking the folder again.
  * - `gone`: it was in a place that is always reachable and is not there any
  *   more, so it was deleted or moved away. Safe to forget.
  */
 export type StoredVaultLookup =
   | { status: 'found'; handle: FileSystemDirectoryHandle }
-  | { status: 'unreachable' }
+  | { status: 'unreachable'; reason?: 'permission' }
   | { status: 'gone' };
 
 /**

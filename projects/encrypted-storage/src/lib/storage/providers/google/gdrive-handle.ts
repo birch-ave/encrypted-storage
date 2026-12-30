@@ -1,5 +1,12 @@
 import { FileInfo } from '../../../backup/backup.types';
-import { DriveFile, driveQueryString, GDriveApiService } from './gdrive-api.service';
+import {
+  DriveFile,
+  DriveFolderTrashedError,
+  driveQueryString,
+  GDriveApiService,
+  isDriveFolder,
+  pickTwin,
+} from './gdrive-api.service';
 
 export type { FileInfo };
 
@@ -10,9 +17,17 @@ function driveFileToInfo(f: { size?: string; modifiedTime?: string }): FileInfo 
   };
 }
 
+function notFound(name: string): DOMException {
+  return new DOMException(`A requested file or directory could not be found: ${name}`, 'NotFoundError');
+}
+
 /**
  * Google Drive-backed implementations of the File System Access API handles.
  * Mirrors node-fs-handle.ts but routes all I/O through the Drive REST API.
+ *
+ * A name stands for one entry here, as it does in a file system. Drive itself
+ * allows several entries of one name in a folder; `pickTwin` says which of them
+ * the name means, for every lookup and every listing alike.
  */
 
 export class GoogleDriveDirectoryHandle {
@@ -20,11 +35,21 @@ export class GoogleDriveDirectoryHandle {
   readonly name: string;
   readonly _folderId: string;
   readonly #api: GDriveApiService;
+  /** Settles once this folder is known not to be in the trash; see {@link #assertNotTrashed}. */
+  #notTrashed: Promise<void> | null;
+  /** False for a folder this handle was opened on by its id: the user can trash it at any time. */
+  readonly #knownNotTrashed: boolean;
 
-  constructor(api: GDriveApiService, folderId: string, name: string) {
+  /**
+   * @param knownNotTrashed - for a folder that a listing just returned or that was just
+   * created: Drive lists nothing that is in the trash, so there is nothing to ask.
+   */
+  constructor(api: GDriveApiService, folderId: string, name: string, knownNotTrashed = false) {
     this.#api = api;
     this._folderId = folderId;
     this.name = name;
+    this.#knownNotTrashed = knownNotTrashed;
+    this.#notTrashed = knownNotTrashed ? Promise.resolve() : null;
   }
 
   async getFileHandle(name: string, options?: { create?: boolean }): Promise<any> {
@@ -32,12 +57,7 @@ export class GoogleDriveDirectoryHandle {
     if (existing) {
       return new GoogleDriveFileHandle(this.#api, existing.id, existing.name, driveFileToInfo(existing));
     }
-    if (!options?.create) {
-      throw new DOMException(
-        `A requested file or directory could not be found: ${name}`,
-        'NotFoundError',
-      );
-    }
+    if (!options?.create) throw notFound(name);
     // Created lazily: the Drive file comes into being when a writable closes
     // with content. Creating an empty placeholder here would leave a 0-byte
     // file behind whenever the write that follows fails, and the backup engine
@@ -48,38 +68,40 @@ export class GoogleDriveDirectoryHandle {
   async getDirectoryHandle(name: string, options?: { create?: boolean }): Promise<any> {
     const existing = await this.#findChild(name, true);
     if (existing) {
-      return new GoogleDriveDirectoryHandle(this.#api, existing.id, existing.name);
+      return new GoogleDriveDirectoryHandle(this.#api, existing.id, existing.name, true);
     }
-    if (!options?.create) {
-      throw new DOMException(
-        `A requested file or directory could not be found: ${name}`,
-        'NotFoundError',
-      );
-    }
+    if (!options?.create) throw notFound(name);
     const created = await this.#api.createFolder(name, this._folderId);
-    return new GoogleDriveDirectoryHandle(this.#api, created.id, created.name);
+    return new GoogleDriveDirectoryHandle(this.#api, created.id, created.name, true);
   }
 
-  async removeEntry(name: string, _options?: { recursive?: boolean }): Promise<void> {
-    const child = await this.#findChild(name);
-    if (!child) {
-      throw new DOMException(
-        `A requested file or directory could not be found: ${name}`,
-        'NotFoundError',
-      );
+  /**
+   * Moves the entry to the Drive trash, which keeps it for 30 days. A deletion
+   * that a sync carries over by mistake can then still be undone, as it can
+   * with the other providers.
+   *
+   * A folder with something in it goes only with `recursive`.
+   */
+  async removeEntry(name: string, options?: { recursive?: boolean }): Promise<void> {
+    const named = await this.#named(name);
+    if (!named.length) throw notFound(name);
+    if (!options?.recursive) {
+      for (const folder of named.filter(isDriveFolder)) {
+        const inside = await this.#api.listFiles(
+          `${driveQueryString(folder.id)} in parents and trashed = false`,
+          'files(id)',
+        );
+        if (inside.length) {
+          throw new DOMException(`The directory is not empty: ${name}`, 'InvalidModificationError');
+        }
+      }
     }
-    await this.#api.deleteFile(child.id);
+    // Every twin of the name: one left behind would bring the entry back.
+    for (const child of named) await this.#api.trashFile(child.id);
   }
 
   async *values(): AsyncGenerator<any> {
-    const children = await this.#listChildren();
-    for (const child of children) {
-      if (child.mimeType === 'application/vnd.google-apps.folder') {
-        yield new GoogleDriveDirectoryHandle(this.#api, child.id, child.name);
-      } else {
-        yield new GoogleDriveFileHandle(this.#api, child.id, child.name, driveFileToInfo(child));
-      }
-    }
+    for (const [, handle] of await this.#childHandles()) yield handle;
   }
 
   [Symbol.asyncIterator]() {
@@ -87,21 +109,11 @@ export class GoogleDriveDirectoryHandle {
   }
 
   async *entries(): AsyncGenerator<[string, any]> {
-    const children = await this.#listChildren();
-    for (const child of children) {
-      if (child.mimeType === 'application/vnd.google-apps.folder') {
-        yield [child.name, new GoogleDriveDirectoryHandle(this.#api, child.id, child.name)];
-      } else {
-        yield [child.name, new GoogleDriveFileHandle(this.#api, child.id, child.name, driveFileToInfo(child))];
-      }
-    }
+    yield* await this.#childHandles();
   }
 
   async *keys(): AsyncGenerator<string> {
-    const children = await this.#listChildren();
-    for (const child of children) {
-      yield child.name;
-    }
+    for (const [name] of await this.#childHandles()) yield name;
   }
 
   async queryPermission(_descriptor?: { mode?: 'read' | 'readwrite' }): Promise<PermissionState> {
@@ -119,7 +131,21 @@ export class GoogleDriveDirectoryHandle {
     return false;
   }
 
-  async #findChild(name: string, isFolder?: boolean): Promise<DriveFile | undefined> {
+  async #childHandles(): Promise<[string, any][]> {
+    return (await this.#listChildren()).map((child) => [
+      child.name,
+      isDriveFolder(child)
+        ? new GoogleDriveDirectoryHandle(this.#api, child.id, child.name, true)
+        : new GoogleDriveFileHandle(this.#api, child.id, child.name, driveFileToInfo(child)),
+    ]);
+  }
+
+  async #findChild(name: string, isFolder: boolean): Promise<DriveFile | undefined> {
+    return pickTwin(await this.#named(name, isFolder));
+  }
+
+  /** Everything in this folder that carries `name`: several where Drive holds twins. */
+  async #named(name: string, isFolder?: boolean): Promise<DriveFile[]> {
     let query = `name = ${driveQueryString(name)} and ${driveQueryString(this._folderId)} in parents and trashed = false`;
     if (isFolder === true) {
       query += ` and mimeType = 'application/vnd.google-apps.folder'`;
@@ -127,11 +153,46 @@ export class GoogleDriveDirectoryHandle {
       query += ` and mimeType != 'application/vnd.google-apps.folder'`;
     }
     const files = await this.#api.listFiles(query);
-    return files[0];
+    await this.#assertNotTrashed();
+    return files;
   }
 
+  /** The folder's entries, one per name and kind. */
   async #listChildren(): Promise<DriveFile[]> {
-    return this.#api.listFiles(`${driveQueryString(this._folderId)} in parents and trashed = false`);
+    const all = await this.#api.listFiles(`${driveQueryString(this._folderId)} in parents and trashed = false`);
+    // A handle lives as long as the vault is open, and the folder can be trashed
+    // meanwhile. It lists nothing then, so an empty listing is asked about again.
+    if (!all.length && !this.#knownNotTrashed) this.#notTrashed = null;
+    await this.#assertNotTrashed();
+    const byName = new Map<string, DriveFile[]>();
+    for (const child of all) {
+      const key = `${isDriveFolder(child) ? 'd' : 'f'}/${child.name}`;
+      const twins = byName.get(key);
+      if (twins) twins.push(child);
+      else byName.set(key, [child]);
+    }
+    return [...byName.values()].map((twins) => pickTwin(twins)!);
+  }
+
+  /**
+   * Fails when this folder is in the Drive trash.
+   *
+   * What is in a trashed folder counts as trashed as well, so a query for what
+   * is not finds nothing there, and the folder passes for an empty one that can
+   * be written to. Asked before anything is made of what a query returned, and
+   * once per handle as long as the answer is no.
+   */
+  #assertNotTrashed(): Promise<void> {
+    this.#notTrashed ??= this.#api.getFileMetadata(this._folderId).then((folder) => {
+      if (folder?.trashed) throw new DriveFolderTrashedError(this.name);
+    });
+    // Asked again next time when Drive could not say, and when the folder is in the
+    // trash: the user may have taken it out since.
+    const asked = this.#notTrashed;
+    asked.catch(() => {
+      if (this.#notTrashed === asked) this.#notTrashed = null;
+    });
+    return asked;
   }
 }
 
@@ -174,7 +235,7 @@ export class GoogleDriveFileHandle {
 
   async getFile(): Promise<File> {
     if (this.#pendingParentId !== null) return new File([], this.name, { lastModified: 0 });
-    const buffer = await this.#api.downloadFile(this._fileId);
+    const buffer = await this.#api.downloadFile(this._fileId, this.#info?.size);
     const lastModified = this.#info?.lastModified ?? Date.now();
     return new File([buffer], this.name, { lastModified });
   }
