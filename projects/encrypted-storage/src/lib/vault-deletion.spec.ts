@@ -165,6 +165,33 @@ describe('deleting a vault', () => {
     });
   });
 
+  describe('with its backups', () => {
+    const backups = [{ providerType: 'google', providerConfig: { folderId: 'f' } }];
+    const register = (shared?: boolean) =>
+      registry.store.set('vault', [
+        { providerType: 'native', providerConfig: { name: 'Papers' }, backups, shared },
+      ]);
+    const deletedBackup = () =>
+      (provider.deleteVaultData.mock.calls as unknown[][]).some(
+        ([config]) => (config as { folderId?: string }).folderId === 'f',
+      );
+
+    it('deletes the backup of the own vault', async () => {
+      register();
+      const { backupFailures } = await service.deleteVaultByHandle(asHandle(dir), { deleteBackups: true });
+      expect(deletedBackup()).toBe(true);
+      expect(backupFailures).toEqual([]);
+    });
+
+    it('never deletes the backup of a vault someone else shared: it is their folder', async () => {
+      register(true);
+      const { backupFailures } = await service.deleteVaultByHandle(asHandle(dir), { deleteBackups: true });
+      expect(deletedBackup()).toBe(false);
+      expect(backupFailures.map((f) => f.providerType)).toEqual(['google']);
+      expect(await tree(dir)).toEqual([]);
+    });
+  });
+
   it('says so when a file could not be deleted, and keeps the vault openable to try again', async () => {
     const docs = await dir.getDirectoryHandle('docs');
     docs.failRemoves(new Error('EBUSY: the file is in use'));

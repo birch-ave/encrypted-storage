@@ -28,7 +28,13 @@ export interface DrivePermission {
   type: string;
 }
 
-/** Thrown when Google Drive returns 403/404 after a token refresh — indicates access was revoked. */
+/**
+ * Thrown when Google Drive returns 403/404 after a token refresh.
+ *
+ * Access may have been revoked. The folder may just as well have been moved or
+ * deleted, or the user signed in to another account: never a reason to delete
+ * anything on the device.
+ */
 export class DriveAccessRevokedError extends Error {
   constructor(status: number, body: string) {
     const reason = driveErrorReason(body);

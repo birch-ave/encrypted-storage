@@ -519,7 +519,8 @@ export class VaultService {
    *
    * When `deleteBackups` is true, also wipes each configured backup's data via its
    * storage provider. Backup deletion is best-effort: failures are logged but do not
-   * prevent the vault itself from being removed.
+   * prevent the vault itself from being removed. The backup of a vault someone else
+   * shared is their folder: it is never deleted, and reported as a failure.
    *
    * Files in the folder that are not part of the vault stay, and the folder with
    * them: `keptFiles` has their paths, to tell the user. Rejects when a file of the
@@ -542,8 +543,10 @@ export class VaultService {
 
     if (opts.deleteBackups) {
       const backups = await this.listBackupsForHandle(handle);
+      const someoneElses = await this.#belongsToSomeoneElse(handle);
       for (const backup of backups) {
         try {
+          if (someoneElses) throw new Error('The backup belongs to the owner of the shared vault');
           const provider = this.#storage.get(backup.providerType);
           await provider.deleteVaultData(backup.providerConfig);
         } catch (e) {
@@ -565,6 +568,15 @@ export class VaultService {
     }
 
     return { backupFailures, keptFiles };
+  }
+
+  /** Whether the vault was shared with this user, who is not its owner. */
+  async #belongsToSomeoneElse(handle: FileSystemDirectoryHandle): Promise<boolean> {
+    // How the open vault was unlocked settles it.
+    if (this.isReady() && this.vault()?.dir?.handle === handle) return this.#role() !== 'owner';
+    const { type, config } = this.#serializeCurrentVault(handle);
+    const idbVaults = (await this.#kv.get<IDBVault[]>(this.#IDB_VAULT_KEY)) || [];
+    return !!idbVaults[this.#findIdbVaultIndex(idbVaults, type, config)]?.shared;
   }
 
   /** Returns `true` when the vault directory is selected, vault metadata is loaded, and the master key is derived. */

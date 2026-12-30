@@ -9,6 +9,8 @@ Versions follow [Semantic Versioning](https://semver.org).
   one cut off by closing the app is removed by the next restore. Before, trying again
   opened the incomplete vault, which was not linked to its backup.
 - A restore fails when a file did not arrive whole.
+- `deleteVaultByHandle` with `deleteBackups` never deletes the backup of a vault that
+  someone else shared. It is the owner's folder, and is reported in `backupFailures`.
 
 ## 2.1.1 - 2026-12-30
 
