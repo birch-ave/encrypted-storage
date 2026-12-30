@@ -2,7 +2,7 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
-## Unreleased
+## 2.2.0 - 2026-12-30
 
 - A restore from a backup that is interrupted no longer leaves half a vault that passes
   for the whole one. `vault.json` is copied last, a failed restore is removed again, and
