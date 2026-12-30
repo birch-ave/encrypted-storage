@@ -7,7 +7,8 @@ import {
   signValue,
   verifyValue,
 } from './owner-signature';
-import { deriveArgon2Kek, isAcceptableArgon2 } from './passphrase-kdf';
+import { vi } from 'vitest';
+import { argon2, deriveArgon2Kek, isAcceptableArgon2, KeyDerivationError } from './passphrase-kdf';
 import { purposeOfFile, VaultCipher, VaultCipherError } from './vault-cipher';
 
 const dek = () => globalThis.crypto.getRandomValues(new Uint8Array(32));
@@ -75,6 +76,23 @@ describe('VaultCipher', () => {
     await expect(cipher.open('file', 'x.enc', oldLayout)).rejects.toThrow(/Not a format-4/);
   });
 
+  it('passes on a failure that is not about the file, and says so for one that is', async () => {
+    const cipher = await VaultCipher.create(dek(), 'v', [dek()]);
+    const sealed = await cipher.seal('doc', 'doc-1', text('x'));
+    const decrypt = vi
+      .spyOn(crypto.subtle, 'decrypt')
+      .mockRejectedValue(new RangeError('Array buffer allocation failed'));
+    try {
+      // Not "failed authentication": the file is fine, and a caller must not replace it.
+      await expect(cipher.open('doc', 'doc-1', sealed)).rejects.toBeInstanceOf(RangeError);
+      // Nor is a retired key tried: it would fail the same way.
+      expect(decrypt).toHaveBeenCalledTimes(1);
+    } finally {
+      decrypt.mockRestore();
+    }
+    expect(read(await cipher.open('doc', 'doc-1', sealed))).toBe('x');
+  });
+
   it('names the purpose of the indexes by file name', () => {
     expect(purposeOfFile('manifest.enc')).toBe('manifest');
     expect(purposeOfFile('assets.enc')).toBe('assets');
@@ -125,6 +143,19 @@ describe('Argon2id', () => {
     const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, k1, text('dek'));
     expect(read(await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, k2, ct))).toBe('dek');
     await expect(crypto.subtle.decrypt({ name: 'AES-GCM', iv }, k3, ct)).rejects.toBeDefined();
+  });
+
+  it('says that the key could not be derived when that is what failed', async () => {
+    const hash = vi
+      .spyOn(argon2, 'hash')
+      .mockRejectedValue(new RangeError('WebAssembly: out of memory'));
+    try {
+      const failed = await deriveArgon2Kek('correct horse', salt, params).catch((e) => e);
+      expect(failed).toBeInstanceOf(KeyDerivationError);
+      expect(failed.cause).toBeInstanceOf(RangeError);
+    } finally {
+      hash.mockRestore();
+    }
   });
 
   it('refuses parameters a tampered slot could use to make cracking cheap or hang the device', async () => {

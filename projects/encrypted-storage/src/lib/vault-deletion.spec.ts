@@ -183,6 +183,26 @@ describe('deleting a vault', () => {
       expect(backupFailures).toEqual([]);
     });
 
+    it('never deletes the backup of a vault a join request of this device has a slot in, opened or not', async () => {
+      register();
+      const key = { kty: 'EC', crv: 'P-256', x: 'x'.repeat(43), y: 'y'.repeat(43) };
+      registry.store.set('recipient-keys', [
+        { publicKey: key, kdf: 'ARGON2ID', saltB64: 's', wrappedPrivateKey: { data: 'd' }, createdAt: '2026-01-01' },
+      ]);
+      dir.addFile(
+        'vault.json',
+        JSON.stringify({
+          version: 4,
+          id: 'v1',
+          name: 'Papers',
+          keys: [{ id: 's1', kind: 'recipient', recipientKey: key, createdAt: '2026-01-01' }],
+        }),
+      );
+      const { backupFailures } = await service.deleteVaultByHandle(asHandle(dir), { deleteBackups: true });
+      expect(deletedBackup()).toBe(false);
+      expect(backupFailures.map((f) => f.providerType)).toEqual(['google']);
+    });
+
     it('never deletes the backup of a vault someone else shared: it is their folder', async () => {
       register(true);
       const { backupFailures } = await service.deleteVaultByHandle(asHandle(dir), { deleteBackups: true });

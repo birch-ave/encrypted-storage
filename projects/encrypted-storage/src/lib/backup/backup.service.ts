@@ -2,6 +2,7 @@ import { Injectable, Signal, signal, computed, inject } from '@angular/core';
 import { PersistenceService } from '@birch-ave/encrypted-storage/local-file-vault';
 import { StorageService } from '../storage/storage.service';
 import { VaultBackup } from '../vault.types';
+import { VaultWriteLock } from '../vault-write-lock';
 import { BackupEngine, FileMerger, FileVerifier } from './backup-engine';
 import {
   BackupDrift,
@@ -93,12 +94,18 @@ export interface SyncReport {
   damaged: string[];
   /** Deletions in the backup held back for the user (`resolveHeldDeletions`). */
   held: number;
+  /**
+   * Files that differed on both sides and could not be merged, so the vault's
+   * copy replaced the backup's. The replaced copy is in the vault's trash.
+   */
+  conflicts: string[];
 }
 
 @Injectable({ providedIn: 'root' })
 export class BackupService {
   #kv = inject(PersistenceService);
   #storage = inject(StorageService);
+  #writeLock = inject(VaultWriteLock);
 
   #entries = signal<EngineEntry[]>([]);
   /** Stable id of the open vault (`vaultIdOf`); what its manifests are keyed by. */
@@ -171,7 +178,8 @@ export class BackupService {
   #reports = signal<Record<string, SyncReport>>({});
   /**
    * The last run's report per provider, keyed by provider type. Only
-   * destinations whose last run trashed, rejected or held something, or found damage, appear.
+   * destinations whose last run trashed, rejected, held or replaced something,
+   * or found damage, appear.
    */
   syncReports: Signal<Record<string, SyncReport>> = this.#reports.asReadonly();
 
@@ -530,31 +538,38 @@ export class BackupService {
       if (result.pulled.length || result.merged.length) changedLocally = true;
       if (!current()) return changedLocally;
 
-      if (result.conflicts.length) {
-        // The run succeeded and the vault kept its copy, so this is not an
-        // error state — but in a shared vault it means somebody's edit was
-        // overwritten, and that must not pass silently.
-        console.warn(
-          `[BackupService] "${entry.providerType}" overwrote diverged file(s):`,
-          result.conflicts,
-        );
-      }
-
-      const { trashed, rejected, held, damaged } = result;
-      const report = !!(trashed.length || rejected.length || held.length || damaged.length);
+      // A conflict is not an error: the run completed and the vault kept its
+      // copy. But in a shared vault it means somebody's edit was replaced, so
+      // it is reported like everything else the user should know about.
+      const { trashed, rejected, held, damaged, conflicts } = result;
+      const report = !!(
+        trashed.length || rejected.length || held.length || damaged.length || conflicts.length
+      );
       if (report) {
-        console.warn(`[BackupService] "${entry.providerType}":`, { trashed, rejected, held, damaged });
+        console.warn(`[BackupService] "${entry.providerType}":`, {
+          trashed,
+          rejected,
+          held,
+          damaged,
+          conflicts,
+        });
       }
       this.#setReport(
         entry.providerType,
         report
-          ? { trashed: trashed.length, rejected: [...rejected], damaged: [...damaged], held: held.length }
+          ? {
+              trashed: trashed.length,
+              rejected: [...rejected],
+              damaged: [...damaged],
+              held: held.length,
+              conflicts: [...conflicts],
+            }
           : null,
       );
 
       if (result.errors.length) {
         this.#updateEntry(entry.providerType, { status: 'error', progress: null });
-      } else if (rejected.length || held.length || damaged.length) {
+      } else if (rejected.length || held.length || damaged.length || conflicts.length) {
         // Not a failure, but not in sync either: the report says why, and the
         // last good time stays what it was.
         this.#updateEntry(entry.providerType, { status: 'idle', progress: null });
@@ -715,6 +730,8 @@ export class BackupService {
     manifest: BackupManifest,
     providerType: string,
   ): BackupEngine {
+    // Taken now: a run may still be going when the next vault is open.
+    const key = this.#manifestKey(providerType);
     return new BackupEngine(
       primaryDir,
       backupDir,
@@ -723,6 +740,8 @@ export class BackupService {
       !!this.#sync.readOnly,
       this.#sync.merger,
       this.#sync.verifier,
+      (task) => this.#writeLock.run(task),
+      (current) => this.#kv.set(key, current),
     );
   }
 

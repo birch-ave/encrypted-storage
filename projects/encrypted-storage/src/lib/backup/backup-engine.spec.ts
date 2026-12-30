@@ -91,6 +91,22 @@ describe('BackupEngine', () => {
       expect(primary.hasFile('manifest.sync-conflict-20260902-101500-ABCDEFG.enc')).toBe(true);
     });
 
+    it('should not copy the conflict copies of desktop sync clients either', async () => {
+      const copies = ["manifest (Ann's conflicted copy 2026-09-02).enc", 'vault-DESKTOP-4KJ2L1M.json'];
+      primary.addFile('manifest.enc', 'winner');
+      for (const copy of copies) primary.addFile(copy, 'loser');
+      // Not a copy of a vault file: a file like any other.
+      primary.addFile('report (1).enc', 'a report');
+
+      const result = await engineFor(emptyManifest()).sync();
+
+      expect(result.pushed.sort()).toEqual(['manifest.enc', 'report (1).enc']);
+      for (const copy of copies) {
+        expect(backup.hasFile(copy), copy).toBe(false);
+        expect(primary.hasFile(copy), copy).toBe(true);
+      }
+    });
+
     it('should forget entries recorded before these paths were excluded', async () => {
       // A vault that was already inside a sync client has the client's files in
       // its backup manifest. They are no longer walked, so without pruning

@@ -340,6 +340,110 @@ describe('SyncConflictHealer', () => {
     expect((await readEncrypted('manifest.enc')).items).toEqual([{ id: 'a' }]);
   });
 
+  it('should not promote a copy that does not open, such as the damaged file LOX set aside', async () => {
+    const setAside = 'manifest.sync-conflict-20260902-101500-LOX.enc';
+    dir.addFile(setAside, 'what was left of the index');
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const result = await healer().heal();
+
+    expect(result).toEqual({ healed: [], unreconciled: [setAside] });
+    expect(dir.hasFile('manifest.enc')).toBe(false);
+    expect(dir.hasFile(setAside)).toBe(true);
+  });
+
+  it('should promote the copy that opens when another one does not', async () => {
+    const setAside = 'manifest.sync-conflict-20260901-101500-LOX.enc';
+    dir.addFile(setAside, 'what was left of the index');
+    await writeEncrypted('manifest.sync-conflict-20260902-101500-ABCDEFG.enc', {
+      version: 2,
+      items: [{ id: 'a' }],
+      collections: [],
+    });
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const result = await healer().heal();
+
+    expect(result).toEqual({ healed: ['manifest.enc'], unreconciled: [setAside] });
+    expect((await readEncrypted('manifest.enc')).items).toEqual([{ id: 'a' }]);
+  });
+
+  it('should fold in the other copies when one of them does not open', async () => {
+    // The first by name is the one LOX set aside as damaged; it must not stand
+    // in the way of the peer's copy next to it.
+    await writeEncrypted('manifest.enc', { version: 2, items: [{ id: 'a' }], collections: [] });
+    const setAside = 'manifest.sync-conflict-20260901-101500-LOX.enc';
+    const peer = 'manifest.sync-conflict-20260902-101500-ABCDEFG.enc';
+    const later = await VaultCipher.create(globalThis.crypto.getRandomValues(new Uint8Array(32)), VAULT_ID);
+    const underLaterKey = 'manifest.sync-conflict-20260903-101500-HIJKLMN.enc';
+    dir.addFile(setAside, 'what was left of the index');
+    await writeEncrypted(peer, { version: 2, items: [{ id: 'b' }], collections: [] });
+    dir.addFile(
+      underLaterKey,
+      new Uint8Array(await later.sealJson('manifest', 'manifest.enc', { version: 2, items: [{ id: 'c' }] })),
+    );
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const result = await healer().heal();
+
+    expect(result.healed).toEqual(['manifest.enc']);
+    expect(result.unreconciled).toEqual([setAside, underLaterKey]);
+    expect((await readEncrypted('manifest.enc')).items.map((i: any) => i.id).sort()).toEqual(['a', 'b']);
+    expect(dir.hasFile(peer)).toBe(false);
+    expect(dir.hasFile(setAside)).toBe(true);
+    expect(dir.hasFile(underLaterKey)).toBe(true);
+  });
+
+  it('should fold in the conflict copies of Dropbox, OneDrive and Google Drive', async () => {
+    await writeEncrypted('manifest.enc', { version: 2, items: [{ id: 'a' }], collections: [] });
+    const copies = [
+      "manifest (Ann's conflicted copy 2026-09-02).enc",
+      'manifest-DESKTOP-4KJ2L1M.enc',
+      'manifest (1).enc',
+    ];
+    for (const [i, copy] of copies.entries()) {
+      await writeEncrypted(copy, { version: 2, items: [{ id: `from-${i}` }], collections: [] });
+    }
+
+    const result = await healer().heal();
+
+    expect(result).toEqual({ healed: ['manifest.enc'], unreconciled: [] });
+    expect((await readEncrypted('manifest.enc')).items.map((i: any) => i.id).sort()).toEqual([
+      'a',
+      'from-0',
+      'from-1',
+      'from-2',
+    ]);
+    for (const copy of copies) expect(dir.hasFile(copy), copy).toBe(false);
+  });
+
+  it('should leave a file alone that only looks like a conflict copy', async () => {
+    // Sealed under its own name, as a file of the app would be: it is no copy of the index.
+    await writeEncrypted('manifest.enc', { version: 2, items: [{ id: 'a' }], collections: [] });
+    const own = 'manifest-ARCHIVE.enc';
+    dir.addFile(own, new Uint8Array(await cipher.sealJson('file', own, { version: 2, items: [{ id: 'x' }] })));
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const result = await healer().heal();
+
+    expect(result).toEqual({ healed: [], unreconciled: [own] });
+    expect(dir.hasFile(own)).toBe(true);
+    expect((await readEncrypted('manifest.enc')).items).toEqual([{ id: 'a' }]);
+  });
+
+  it('should merge a Dropbox conflict copy of vault.json without a vault key', async () => {
+    dir.addFile('vault.json', JSON.stringify(await vaultInfo([await slot('owner-issued')])));
+    const copy = "vault (Ann's conflicted copy 2026-09-02).json";
+    dir.addFile(copy, JSON.stringify(await vaultInfo([await slot('recipient-claimed')])));
+
+    const result = await healer(false).heal();
+
+    expect(result.healed).toEqual(['vault.json']);
+    const merged = JSON.parse(await dir.readFile('vault.json')) as VaultInfo;
+    expect(merged.keys.map((k) => k.id).sort()).toEqual(['owner-issued', 'recipient-claimed']);
+    expect(dir.hasFile(copy)).toBe(false);
+  });
+
   it('should keep an entry whose blob has not arrived yet', async () => {
     // The index and the blobs are separate files with no transaction between
     // them, so a peer routinely holds a manifest listing a document whose

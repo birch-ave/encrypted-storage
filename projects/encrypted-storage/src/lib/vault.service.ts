@@ -39,8 +39,10 @@ import {
   saveIndexCopy,
   saveVaultInfoCopy,
   setAside,
+  unlistedDocuments,
   VAULT_COPIES_DIR,
 } from './recovery/vault-copies';
+import { VaultWriteLock } from './vault-write-lock';
 import { SyncConflictHealer } from './sync/sync-conflict-healer';
 import { isExternalSyncArtifact } from './sync/external-sync';
 import { pickableBackupDestinations, resolveBackupFolder } from './backup/backup-destination';
@@ -82,8 +84,13 @@ import {
   type OwnerPrivateKey,
   type OwnerPublicKey,
 } from './crypto/owner-signature';
-import { VAULT_KDF_PARAMS } from './crypto/passphrase-kdf';
-import { purposeOfFile, VaultCipher } from './crypto/vault-cipher';
+import { KeyDerivationError, VAULT_KDF_PARAMS } from './crypto/passphrase-kdf';
+import {
+  parseOpenedJson,
+  purposeOfFile,
+  VaultCipher,
+  VaultCipherError,
+} from './crypto/vault-cipher';
 import {
   assertSupportedVaultFormat,
   IDBVault,
@@ -199,6 +206,23 @@ function sameBytes(a: Uint8Array | null, b: Uint8Array): boolean {
   return !!a && a.byteLength === b.byteLength && a.every((v, i) => v === b[i]);
 }
 
+/** Whether two checked versions of `vault.json` say the same, in whatever order their slots are. */
+function sameVaultInfo(a: VaultInfo, b: VaultInfo): boolean {
+  const normal = (v: VaultInfo) =>
+    canonicalJson({ ...v, keys: [...v.keys].sort((x, y) => (x.id < y.id ? -1 : 1)) });
+  return normal(a) === normal(b);
+}
+
+/**
+ * Takes an error that says nothing about the file being read past the code that
+ * replaces a damaged one.
+ */
+class NotTheFilesFault extends Error {
+  constructor(override readonly cause: unknown) {
+    super('The file could not be decrypted');
+  }
+}
+
 /**
  * Manages the encrypted vault lifecycle: directory selection, passphrase-based
  * key derivation, vault initialization/unlock, and encrypted read/write
@@ -212,6 +236,14 @@ export class VaultService {
   #backup = inject(BackupService);
   #quickUnlock = inject(QuickUnlockService);
   #kdfParams = inject(VAULT_KDF_PARAMS);
+  /**
+   * One at a time for whatever reads `manifest.enc` or `vault.json` of the open
+   * vault and writes it back with a change: a save, a sync and the healing of
+   * conflict copies each merge what they read, and two of them interleaved
+   * would have the second write drop what the first one added. Not reentrant:
+   * nothing that runs under it may ask for it again.
+   */
+  #writeLock = inject(VaultWriteLock);
 
   #vault: VaultInfo | null = null;
   /**
@@ -421,6 +453,7 @@ export class VaultService {
     this.#indexCopiedAt = 0;
     this.#indexCopied = null;
     this.#indexSaved = null;
+    this.#copyIsAhead = false;
     this.recoveredIndex.set(null);
     for (const provider of this.#storage.list()) provider.signOut?.();
   }
@@ -586,7 +619,16 @@ export class VaultService {
     if (this.isReady() && this.vault()?.dir?.handle === handle) return this.#role() !== 'owner';
     const { type, config } = this.#serializeCurrentVault(handle);
     const idbVaults = (await this.#kv.get<IDBVault[]>(this.#IDB_VAULT_KEY)) || [];
-    return !!idbVaults[this.#findIdbVaultIndex(idbVaults, type, config)]?.shared;
+    if (idbVaults[this.#findIdbVaultIndex(idbVaults, type, config)]?.shared) return true;
+    // A vault that came with an invite is marked when it is first opened. One
+    // that never opened here is someone else's all the same when a key this
+    // device made for a join request has a slot in it.
+    const info = await this.readVaultInfo(handle).catch(() => null);
+    if (!info) return false;
+    const mine = [...(await this.#storedRecipientKeys()), ...(await readShareKeyCopies(handle))];
+    return allRecipientSlots(info).some((s) =>
+      mine.some((k) => sameRecipientKey(k.publicKey, s.recipientKey)),
+    );
   }
 
   /** Returns `true` when the vault directory is selected, vault metadata is loaded, and the master key is derived. */
@@ -1256,7 +1298,7 @@ export class VaultService {
     if (!passphrase) throw new Error('Passphrase must not be empty');
     const made = await createRecipientKey(this.#crypto, passphrase, this.#kdfParams);
     const { stored } = made;
-    const keys = await this.#storedRecipientKeys();
+    const keys = await this.#storedRecipientKeys(true);
     await this.#kv.set(RECIPIENT_KEYS_KEY, [...keys, stored]);
     this.#freshRecipientKey = { ...made, passphrase };
     return { publicKey: stored.publicKey, checkCode: await recipientCheckCode(stored.publicKey), createdAt: stored.createdAt };
@@ -1276,8 +1318,16 @@ export class VaultService {
     return !!this.#freshRecipientKey;
   }
 
-  async #storedRecipientKeys(): Promise<StoredRecipientKey[]> {
-    const raw = await this.#kv.get<unknown>(RECIPIENT_KEYS_KEY).catch(() => null);
+  /**
+   * The recipient keys in this device's storage. Storage that cannot be read
+   * gives none, which is right for an unlock: the copies in the vault's folder
+   * stand in. `strict` is for a caller that writes the list back. Taken for
+   * empty, a list that could not be read would be replaced by the one key
+   * being added, and the keys to every other shared vault would be gone.
+   */
+  async #storedRecipientKeys(strict = false): Promise<StoredRecipientKey[]> {
+    const read = this.#kv.get<unknown>(RECIPIENT_KEYS_KEY);
+    const raw = await (strict ? read : read.catch(() => null));
     return Array.isArray(raw) ? raw.filter(isStoredRecipientKey) : [];
   }
 
@@ -1293,7 +1343,7 @@ export class VaultService {
     ownerKey: OwnerPublicKey,
   ): Promise<void> {
     try {
-      const keys = await this.#storedRecipientKeys();
+      const keys = await this.#storedRecipientKeys(true);
       const others = keys.filter((k) => !sameRecipientKey(k.publicKey, stored.publicKey));
       const isKept = keys.some((k) => k.wrappedPrivateKey.data === stored.wrappedPrivateKey.data);
       if (!isKept) await this.#kv.set(RECIPIENT_KEYS_KEY, [...others, storedKeyOf(stored)]);
@@ -1354,8 +1404,13 @@ export class VaultService {
 
     this.#unlockSecret = next;
     this.#activeSlotId.set(slot.id);
-    // The PIN wraps a secret that no longer opens anything.
-    await this.disableQuickUnlock();
+    // The PIN wraps a secret that no longer opens anything. The passphrase is
+    // changed by now, on disk and in this session: failing here would report
+    // the change as failed, and the user would go on with the old one. A PIN
+    // that stays unlocks nothing and is refused like a wrong one.
+    await this.disableQuickUnlock().catch((e) =>
+      console.warn('[VaultService] Could not remove the PIN of the replaced passphrase:', e),
+    );
   }
 
   /**
@@ -1377,34 +1432,132 @@ export class VaultService {
    * the callers wrap and sign is for the key they hold: a new passphrase would
    * not open the vault, and a re-key would undo the other one.
    */
-  async #updateVaultInfoOnDisk(
+  #updateVaultInfoOnDisk(
     mutate: (info: VaultInfo) => VaultInfo | Promise<VaultInfo>,
   ): Promise<VaultInfo> {
-    const handle = this.vault()?.dir?.handle;
-    if (!handle || !this.#ownerKey) throw new Error('No active vault');
+    // Read, change and write as one step: a sync that merges `vault.json` in
+    // between would have its slots overwritten by this write, or this change
+    // by its own.
+    return this.#writeLock.run(async () => {
+      const handle = this.vault()?.dir?.handle;
+      const ownerKey = this.#ownerKey;
+      if (!handle || !ownerKey) throw new Error('No active vault');
 
-    const fh = await handle.getFileHandle('vault.json', { create: false });
-    const onDisk: unknown = JSON.parse(await (await fh.getFile()).text());
-    assertSupportedVaultFormat(onDisk);
-    const open = this.#vault ?? onDisk;
-    const base = await mergeVaultInfos(open, onDisk, this.#ownerKey).catch((e) => {
-      throw e instanceof VaultKeyMismatchError ? new Error(KEY_CHANGED, { cause: e }) : e;
+      const fh = await handle.getFileHandle('vault.json', { create: false });
+      const onDisk: unknown = JSON.parse(await (await fh.getFile()).text());
+      assertSupportedVaultFormat(onDisk);
+      const open = this.#vault ?? onDisk;
+      const base = await mergeVaultInfos(open, onDisk, ownerKey).catch((e) => {
+        throw e instanceof VaultKeyMismatchError ? new Error(KEY_CHANGED, { cause: e }) : e;
+      });
+      if (base.keyId !== open.keyId) throw new Error(KEY_CHANGED);
+
+      const next = await mutate(base);
+      await this.#writeJsonRaw(fh, next);
+      this.#adoptVaultInfo(next);
+      await this.#copyVaultInfo(handle, next);
+      await this.#removeTempsOlderThan(handle, 'vault.json');
+      return next;
     });
-    if (base.keyId !== open.keyId) throw new Error(KEY_CHANGED);
-
-    const next = await mutate(base);
-    await this.#writeJsonRaw(fh, next);
-    this.#adoptVaultInfo(next);
-    await this.#copyVaultInfo(handle, next);
-    return next;
   }
+
+  /**
+   * Set for a session that found the copy of `vault.json` ahead of the file and
+   * could not take it over (see {@link #adoptLaterCopy}): the copy is then left
+   * as it is, since it holds what nothing else does.
+   */
+  #copyIsAhead = false;
 
   /** Keeps the second copy of `vault.json` equal to `info`. A vault without it still works. */
   async #copyVaultInfo(dir: FileSystemDirectoryHandle, info: VaultInfo): Promise<void> {
+    if (this.#copyIsAhead) return;
     try {
       await saveVaultInfoCopy(dir, info);
     } catch (e) {
       console.warn('[VaultService] Could not keep a copy of vault.json:', e);
+    }
+  }
+
+  /**
+   * Takes over what the copy of `vault.json` has and the file itself lacks,
+   * before the copy is made equal to the file.
+   *
+   * The copy follows every change of `vault.json`, so it is only ahead when
+   * `vault.json` was put back to an earlier state: by a sync client, by a
+   * backup of the folder, or by hand. Making the copy equal to that would lose
+   * what was changed since. After a re-key it is the only wrapped copy of the
+   * key every document written since is encrypted with.
+   *
+   * Only what the owner signed counts and a merge never brings a revoked slot
+   * back, so an old or an altered copy changes nothing here.
+   *
+   * When the copy cannot be taken over, both files are left as they are for
+   * this session: its key is one these credentials do not open, it revokes the
+   * slot that just opened the vault, or the two hold keys that do not know
+   * each other. The vault is open either way, with what did open it.
+   */
+  async #adoptLaterCopy(
+    handle: FileSystemDirectoryHandle,
+    credentials: VaultCredentials,
+  ): Promise<void> {
+    const open = this.#vault;
+    const ownerKey = this.#ownerKey;
+    if (!open || !ownerKey) return;
+    const copy = await readVaultInfoCopy(handle);
+    if (!copy || copy.id !== open.id) return;
+    // A copy the owner did not sign is nothing to keep.
+    if (!(await checkVaultInfo(copy, ownerKey).catch(() => null))) return;
+    try {
+      const merged = await mergeVaultInfos(open, copy, ownerKey);
+      if (sameVaultInfo(merged, open)) return;
+      const primary = await handle.getFileHandle('vault.json', { create: false });
+      if (merged.keyId !== open.keyId) {
+        // A later key. In memory first: if the write fails, this session still
+        // reads and writes with it, and the copy that holds it stays.
+        const resolved = await this.#resolveVaultKey(merged, credentials);
+        this.#adoptVaultInfo(resolved.info);
+        await this.#adoptResolvedKey(resolved);
+        await this.#writeLock.run(() => this.#writeJsonRaw(primary, copy));
+      } else {
+        const active = this.#activeSlotId();
+        if (!merged.keys.some((s) => s.id === active && isLiveSlot(s))) {
+          throw new Error('The copy revokes the slot that opened the vault');
+        }
+        // Only the owner's unlock can sign an owner slot again whose signature
+        // is damaged. Anyone else writes nothing that would be without one.
+        if (this.#role() !== 'owner' && !passphraseSlots(merged).length) {
+          throw new Error('The merged vault.json would have no owner slot');
+        }
+        await this.#writeLock.run(() => this.#writeJsonRaw(primary, merged));
+        this.#adoptVaultInfo(merged);
+      }
+      console.warn('[VaultService] vault.json was behind its copy and took over what the copy has.');
+    } catch (e) {
+      this.#copyIsAhead = true;
+      console.warn(
+        '[VaultService] vault.json is behind its copy, which could not be taken over. Both are kept:',
+        e,
+      );
+    }
+  }
+
+  /**
+   * What the copy of `vault.json` and `info` say together, when that is more
+   * than `info`, which did not open with the credentials given. Null otherwise.
+   * See {@link #adoptLaterCopy}: the passphrase may be the one of the later copy.
+   */
+  async #copyAheadOf(dir: FileSystemDirectoryHandle, info: VaultInfo): Promise<VaultInfo | null> {
+    try {
+      const copy = await readVaultInfoCopy(dir);
+      if (!copy || copy.id !== info.id) return null;
+      const ownerKey = (await this.#pinnedOwnerKey(info.id)) ?? publicOf(info.ownerKey);
+      const [checked, merged] = await Promise.all([
+        checkVaultInfo(info, ownerKey),
+        mergeVaultInfos(info, copy, ownerKey),
+      ]);
+      return sameVaultInfo(merged, checked) ? null : merged;
+    } catch {
+      return null;
     }
   }
 
@@ -1439,6 +1592,9 @@ export class VaultService {
       await this.#handleCloudTokenActivation(this.vault()!.dir.handle).catch(() => undefined);
       await this.#initializeBackupsIfConfigured();
     } catch (e) {
+      // No key was derived, so nothing is known about the new slots. The
+      // session goes on with the key it has, and the next refresh tries again.
+      if (e instanceof KeyDerivationError) throw e;
       console.warn('[VaultService] The vault moved to a key this session cannot open; locking:', e);
       const reason = e instanceof VaultAccessEndedError ? 'access-ended' : 'key-changed';
       this.logout();
@@ -1521,10 +1677,14 @@ export class VaultService {
    * Throws if the picked source isn't a valid vault directory, or when the copy
    * fails. Nothing of it stays on the device then, and it can be tried again.
    */
-  async restoreFromBackup(type: string, options?: ConnectOptions): Promise<RestoreResult> {
+  async restoreFromBackup(
+    type: string,
+    options?: ConnectOptions,
+    restore?: { shared?: boolean },
+  ): Promise<RestoreResult> {
     const backupProvider = this.#storage.get(type);
     const backupDir = await backupProvider.connect(options);
-    return this.restoreFromHandle(type, backupDir);
+    return this.restoreFromHandle(type, backupDir, restore);
   }
 
   /**
@@ -1563,8 +1723,20 @@ export class VaultService {
    * instead of prompting the user. Used by the new-vault folder picker when
    * the user accidentally picks an existing vault folder, so they don't see
    * a second picker.
+   *
+   * `shared` says the backup is someone else's vault, such as one an invite
+   * names. It is listed as shared from the start then, not only once it has
+   * been opened: until then, deleting it from the list of vaults would
+   * otherwise offer to delete the backup too, which is the owner's vault.
+   *
+   * Refuses a target folder that already holds a vault's data. The copy would
+   * replace its `vault.json`, and with it the only key to what is there.
    */
-  async restoreFromHandle(type: string, backupDir: FileSystemDirectoryHandle): Promise<RestoreResult> {
+  async restoreFromHandle(
+    type: string,
+    backupDir: FileSystemDirectoryHandle,
+    restore?: { shared?: boolean },
+  ): Promise<RestoreResult> {
     const backupProvider = this.#storage.get(type);
 
     const backupInfo = await this.readVaultInfo(backupDir);
@@ -1582,10 +1754,17 @@ export class VaultService {
 
     const primary = this.#storage.getPrimaryProvider();
     const localDir = await primary.connect({ name: backupInfo.name });
+    // Before anything is noted or written: a folder of that name may have been
+    // there already, and whatever cleans up after a failed or an interrupted
+    // restore must never find another vault in it.
+    const before = await this.#assertNoVaultData(localDir, 'restore a vault');
+    const wasEmpty = [...before].every(isExternalSyncArtifact);
     const localConfig = primary.serialize(localDir);
     const backup: VaultBackup = { providerType: type, providerConfig: backupProvider.serialize(backupDir) };
-    // Noted down first, so that what is left when the app is closed can be found.
-    await this.#noteRestore(primary, localConfig, true);
+    // Noted down first, so that what is left when the app is closed can be
+    // found. Not for a folder that held something: what is noted is removed
+    // as a whole.
+    if (wasEmpty) await this.#noteRestore(primary, localConfig, true);
     try {
       // Raw writes: copying a vault in is how a *new* vault arrives on this
       // device, so it must not be judged against the role of whatever is open now.
@@ -1597,21 +1776,32 @@ export class VaultService {
       await this.#backup.seedManifest(vaultIdOf(backupInfo), type, copied);
 
       const idbVaults = (await this.#kv.get<IDBVault[]>(this.#IDB_VAULT_KEY)) || [];
-      idbVaults.push({ providerType: primary.type, providerConfig: localConfig, backups: [backup] });
+      idbVaults.push({
+        providerType: primary.type,
+        providerConfig: localConfig,
+        backups: [backup],
+        ...(restore?.shared ? { shared: true } : {}),
+      });
       await this.#kv.set<IDBVault[]>(this.#IDB_VAULT_KEY, idbVaults);
     } catch (e) {
       // The backup still has everything. What cannot be removed now stays noted.
       try {
-        await this.#deleteVaultFolder(localDir, primary);
-        await this.#noteRestore(primary, localConfig, false);
+        if (wasEmpty) {
+          await this.#deleteVaultFolder(localDir, primary);
+          await this.#noteRestore(primary, localConfig, false);
+        } else {
+          await this.#removeRestored(localDir, before);
+        }
       } catch (cleanup) {
         console.warn('[VaultService] Could not remove an unfinished restore:', cleanup);
       }
       throw e;
     }
-    await this.#noteRestore(primary, localConfig, false).catch((e) => {
-      console.warn('[VaultService] Could not note the restore as finished:', e);
-    });
+    if (wasEmpty) {
+      await this.#noteRestore(primary, localConfig, false).catch((e) => {
+        console.warn('[VaultService] Could not note the restore as finished:', e);
+      });
+    }
 
     const initialized = await this.#hasVaultJson(localDir);
     const info = initialized ? await this.readVaultInfo(localDir) : null;
@@ -1625,6 +1815,22 @@ export class VaultService {
     const sessionToken = this.#tokenProvider(type)?.sessionRefreshToken;
     if (tokenKey && sessionToken) this.#restoredTokens.set(`${type}:${tokenKey}`, sessionToken);
     return { kind: 'restored', name: backupInfo.name };
+  }
+
+  /**
+   * Removes what a restore that failed put into `dir`, a folder that was not
+   * empty when it started: everything that was not there `before`, and the
+   * documents in a `docs` folder that was, since that held none.
+   */
+  async #removeRestored(dir: FileSystemDirectoryHandle, before: ReadonlySet<string>): Promise<void> {
+    for (const name of await entryNames(dir)) {
+      if (!before.has(name)) await dir.removeEntry(name, { recursive: true });
+    }
+    if (!before.has('docs')) return;
+    const docs = await dir.getDirectoryHandle('docs', { create: false });
+    for (const name of await entryNames(docs)) {
+      if (!isExternalSyncArtifact(name)) await docs.removeEntry(name, { recursive: true });
+    }
   }
 
   /** Notes that a restore into the folder `config` names has started, or ended. */
@@ -1778,7 +1984,13 @@ export class VaultService {
     const provider = this.#storage.getPrimaryProvider();
     const scanned = (await provider.listVaults?.()) ?? [];
 
-    const idbVaults = (await this.#kv.get<IDBVault[]>(this.#IDB_VAULT_KEY)) || [];
+    // The vaults in the store's own folder are listed without the registry.
+    // When the app's storage cannot be read, they must still be there to open.
+    const idbVaults =
+      (await this.#kv.get<IDBVault[]>(this.#IDB_VAULT_KEY).catch((e) => {
+        console.warn('[VaultService] Could not read the list of vaults in other folders:', e);
+        return null;
+      })) || [];
     const extra: VaultListing[] = [];
     const gone: Record<string, unknown>[] = [];
     for (const entry of idbVaults) {
@@ -2018,10 +2230,15 @@ export class VaultService {
       try {
         return await this.#unlockExistingVault(vaultDir.handle, info, credentials);
       } catch (e) {
+        // No key came out of the passphrase at all. Neither file is at fault.
+        if (e instanceof KeyDerivationError) throw e;
         // Damage inside a key slot looks like a wrong passphrase. The copy is
-        // only tried when the signatures say the file is damaged: an intact
-        // one that refuses the passphrase is right about it.
-        const copy = await this.#copyForDamaged(vaultDir.handle, info);
+        // only tried when the signatures say the file is damaged, or when it
+        // holds what the file lacks: an intact one that refuses the passphrase
+        // is right about it, unless it was put back to an earlier state.
+        const copy =
+          (await this.#copyForDamaged(vaultDir.handle, info)) ??
+          (await this.#copyAheadOf(vaultDir.handle, info));
         if (!copy) throw e;
         await this.#unlockExistingVault(vaultDir.handle, copy, credentials).catch(() => {
           throw e;
@@ -2081,7 +2298,14 @@ export class VaultService {
       this.#adoptVaultInfo(resolved.info);
       await this.#adoptResolvedKey(resolved);
       this.#lockReason.set(null);
-      await this.#pinOwnerKey(resolved.info.id, resolved.ownerKey);
+      // The vault is open. What follows in the app's own storage is
+      // bookkeeping, and storage that is full or was evicted must not turn a
+      // right passphrase into a failed unlock. Without the pin, a recipient's
+      // next unlock takes the owner key from the share key's copy in the
+      // folder, or is refused: it never trusts more than with it.
+      await this.#pinOwnerKey(resolved.info.id, resolved.ownerKey).catch((e) =>
+        console.warn('[VaultService] Could not pin the owner key on this device:', e),
+      );
 
       // The owner's device repairs a vault.json that did not check out (a
       // replaced owner key, forged or stripped entries): it holds the signing
@@ -2092,13 +2316,17 @@ export class VaultService {
         );
       }
 
+      await this.#adoptLaterCopy(handle, credentials);
       if (this.#vault) await this.#copyVaultInfo(handle, this.#vault);
       if (resolved.shareKey) {
         await this.#keepShareKey(handle, resolved.shareKey, resolved.info.id, resolved.ownerKey);
       }
+      await this.#removeTempsOlderThan(handle, 'vault.json');
 
       await this.#handleCloudTokenActivation(handle);
-      await this.#ensureIdbEntry();
+      await this.#ensureIdbEntry().catch((e) =>
+        console.warn('[VaultService] Could not add the vault to the list on this device:', e),
+      );
 
       // Now that the key is available, the encrypted indexes can be healed too —
       // and it has to happen before the init callbacks, which are what read them.
@@ -2165,6 +2393,7 @@ export class VaultService {
         // device that made a join request: the local copy predates the invite.
         // Say that, not "wrong passphrase". Every owner device has the pin.
         return this.#resolveWithPassphrase(info, credentials.secret).catch(async (e) => {
+          if (e instanceof KeyDerivationError) throw e;
           if ((await this.#storedRecipientKeys()).length === 0) throw e;
           if (await this.#pinnedOwnerKey(info.id)) throw e;
           throw new NoRecipientSlotError();
@@ -2440,7 +2669,9 @@ export class VaultService {
     const vHandle = await handle.getFileHandle('vault.json', { create: true });
     try {
       await this.#writeJsonRaw(vHandle, created);
-      await this.#pinOwnerKey(id, ownerKey);
+      await this.#pinOwnerKey(id, ownerKey).catch((e) =>
+        console.warn('[VaultService] Could not pin the owner key on this device:', e),
+      );
       // Create docs directory
       await handle.getDirectoryHandle('docs', { create: true });
       if (this.#setup.length) await Promise.all(this.#setup.map((s) => s()));
@@ -2480,10 +2711,13 @@ export class VaultService {
    * The last line of defence against re-keying a vault: creating writes a new
    * DEK, so creating over existing documents makes all of them undecryptable.
    */
-  async #assertNoVaultData(handle: FileSystemDirectoryHandle): Promise<Set<string>> {
+  async #assertNoVaultData(
+    handle: FileSystemDirectoryHandle,
+    action = 'create a vault',
+  ): Promise<Set<string>> {
     const names = new Set(await entryNames(handle));
     const refuse = (what: string) =>
-      new VaultCorruptError(`Refusing to create a vault: the folder already holds ${what}`);
+      new VaultCorruptError(`Refusing to ${action}: the folder already holds ${what}`);
     if (names.has('vault.json')) throw refuse('a vault.json');
     if (names.has('manifest.enc')) throw refuse('a manifest.enc');
     if (names.has('docs')) {
@@ -2989,11 +3223,7 @@ export class VaultService {
       text = await (await fh.getFile()).text();
     } catch (e) {
       if (!isNotFoundError(e)) throw e;
-      const recovered = await this.#recoverVaultJsonFromTemp(dir);
-      // An emptied folder is no vault, whatever the copies say: only data that
-      // nothing else opens brings the old vault.json back.
-      if (recovered || !(await holdsVaultData(dir))) return recovered;
-      return this.#restoreVaultJsonCopy(dir, null);
+      return this.#recoverLostVaultJson(dir);
     }
     let info: unknown;
     try {
@@ -3026,42 +3256,84 @@ export class VaultService {
   }
 
   /**
-   * Restores `vault.json` from a write that was cut short between its two steps.
+   * Puts a missing `vault.json` together from what is left of it: the
+   * temporaries of writes that were cut short, and the copy. Null when there is
+   * neither.
    *
    * Native writes go to `vault.json.tmp-<a>-<b>` first and are then renamed over
    * the target. The Capacitor plugin deletes the target before it renames, so a
    * kill at exactly that moment leaves no `vault.json`, only the complete temp
    * file. A temp file that is itself incomplete fails to parse and is ignored.
-   * The newest valid one is copied back to `vault.json`; null when there is none.
    *
-   * "Valid" is `isVaultInfoShape`: a temp file is restored verbatim, in
-   * whatever format it was written, and the strict read that follows applies
-   * the format check to the result — so a too-new format is still refused, with
-   * the right error rather than as "no vault here".
+   * None of them is taken alone when there are several. A temporary can be
+   * older than the copy, left by a write that was cut short before a later one
+   * went through, and would bring back a passphrase replaced since. So they are
+   * merged like the versions of two devices: every slot the owner signed in
+   * any of them, a revoked one staying revoked, and of two key generations
+   * the later. Where two cannot be merged, the newest temporary goes before
+   * an older one and the copy comes last.
+   *
+   * The copy only counts next to data. An emptied folder is no vault, whatever
+   * the copies say: only data that nothing else opens brings the old
+   * `vault.json` back.
+   *
+   * A temp file is a candidate when it is `isVaultInfoShape`, in whatever format
+   * it was written, and the strict read that follows applies the format check
+   * to the result — so a too-new format is still refused, with the right error
+   * rather than as "no vault here".
    */
-  async #recoverVaultJsonFromTemp(dir: FileSystemDirectoryHandle): Promise<VaultInfo | null> {
-    let best: { info: VaultInfo; modified: number } | null = null;
-    for await (const entry of dir as any) {
-      const name: string = Array.isArray(entry) ? entry[0] : entry.name;
-      if (!/^vault\.json\.tmp-\d+-\d+$/.test(name)) continue;
+  async #recoverLostVaultJson(dir: FileSystemDirectoryHandle): Promise<VaultInfo | null> {
+    const temps: { info: VaultInfo; modified: number }[] = [];
+    for (const name of await this.#tempsOf(dir, 'vault.json')) {
       try {
         const file = await (await dir.getFileHandle(name, { create: false })).getFile();
-        const text = await file.text();
-        const info: unknown = JSON.parse(text);
-        if (!isVaultInfoShape(info)) continue;
-        if (!best || file.lastModified > best.modified) {
-          best = { info, modified: file.lastModified };
-        }
+        const info: unknown = JSON.parse(await file.text());
+        if (isVaultInfoShape(info)) temps.push({ info, modified: file.lastModified });
       } catch {
         // An incomplete or unreadable temp file is not a candidate.
       }
     }
-    if (!best) return null;
+    temps.sort((a, b) => b.modified - a.modified);
+    const copy = (await holdsVaultData(dir)) ? await readVaultInfoCopy(dir) : null;
+    const candidates = [...temps.map((t) => t.info), ...(copy ? [copy] : [])];
+    if (!candidates.length) return null;
+
+    let recovered = candidates[0];
+    for (const other of candidates.slice(1)) {
+      recovered = await this.#joinVaultInfos(recovered, other);
+    }
+    console.warn('[VaultService] vault.json was lost; restored it from what was left of it.');
     if (!this.isReadOnly()) {
       const fh = await dir.getFileHandle('vault.json', { create: true });
-      await this.#writeJsonRaw(fh, best.info);
+      await this.#writeJsonRaw(fh, recovered);
     }
-    return best.info;
+    return recovered;
+  }
+
+  /**
+   * Of two versions of one `vault.json`: the one that already says what both
+   * say together, as it is, or else the merge of both. `first`, the one to
+   * prefer, when they cannot be merged.
+   */
+  async #joinVaultInfos(first: VaultInfo, second: VaultInfo): Promise<VaultInfo> {
+    try {
+      assertSupportedVaultFormat(first);
+      assertSupportedVaultFormat(second);
+      if (first.id !== second.id) return first;
+      const ownerKey = (await this.#pinnedOwnerKey(first.id)) ?? publicOf(first.ownerKey);
+      const merged = await mergeVaultInfos(first, second, ownerKey);
+      for (const one of [first, second]) {
+        // As it is, with what its signatures do not cover: an owner slot whose
+        // signature is damaged is signed again by the owner's unlock.
+        const checked = await checkVaultInfo(one, ownerKey).catch(() => null);
+        if (checked && sameVaultInfo(merged, checked)) return one;
+      }
+      // A merge keeps what is signed. Not where that leaves the owner no way in.
+      if (!passphraseSlots(merged).length && passphraseSlots(first).length) return first;
+      return merged;
+    } catch {
+      return first;
+    }
   }
 
   /**
@@ -3138,22 +3410,74 @@ export class VaultService {
       }
       data = recovered;
     }
+    const cipher = this.#requireCipher();
     let value: T;
     try {
-      value = await this.#requireCipher().openJson<T>(purposeOfFile(file), file, data);
+      // Only a file that is itself at fault is replaced: one that does not
+      // authenticate, or holds something else than an index. A decryption that
+      // failed for another reason, such as no memory for it, says nothing
+      // about the file. It stays, and the caller gets the error as it is.
+      const opened = await cipher.open(purposeOfFile(file), file, data).catch((e) => {
+        throw e instanceof VaultCipherError ? e : new NotTheFilesFault(e);
+      });
+      value = await parseOpenedJson<T>(opened);
     } catch (e) {
+      if (e instanceof NotTheFilesFault) throw e.cause;
       const rebuilt = await this.#recoverIndex(file, new Uint8Array(data));
       if (rebuilt) return rebuilt as T;
       throw e;
     }
     if (file === DOCUMENT_INDEX) {
+      const isFirstRead = !this.#indexRead;
       this.#indexRead = true;
       // Not every time: what a sync client left there may be older than the copy.
       if (!this.isReadOnly() && Date.now() - this.#indexCopiedAt >= INDEX_COPY_INTERVAL_MS) {
         await this.#copyIndex(this.vault()!.dir!.handle, new Uint8Array(data));
       }
+      if (isFirstRead) value = await this.#withUnlistedDocuments(value);
     }
     return value;
+  }
+
+  /**
+   * `index`, the document index as just read, with an entry for every document
+   * in `docs/` that it lists neither as there nor as deleted.
+   *
+   * Such a document is complete and opens with the vault's key, but nothing
+   * shows it: its entry was lost with a save that was cut short after the file
+   * was written, or with an index another device or an older copy replaced. It
+   * gets a made-up name, like a document a rebuilt index did not know, and the
+   * index is saved with it. A reader gets the entries without the save.
+   *
+   * Once per session, with the first read. Later a document without an entry
+   * is one the app is adding right now.
+   */
+  async #withUnlistedDocuments<T>(index: T): Promise<T> {
+    const dir = this.vault()?.dir?.handle;
+    const cipher = this.#cipher;
+    const items = (index as { items?: unknown } | null)?.items;
+    if (!dir || !cipher || !Array.isArray(items)) return index;
+    let added: { id: string }[];
+    try {
+      const listed = new Set<string>(items.map((i: { id?: string } | null) => i?.id ?? ''));
+      added = await unlistedDocuments(dir, cipher, listed);
+    } catch (e) {
+      // The index itself is fine; the documents are looked for again next time.
+      console.warn('[VaultService] Could not look for documents manifest.enc does not list:', e);
+      return index;
+    }
+    if (!added.length) return index;
+    console.warn(`[VaultService] manifest.enc did not list ${added.length} document(s). Added.`);
+    const withThem = { ...index, items: [...items, ...added] } as T;
+    if (!this.isReadOnly()) {
+      // What is on disk is merged in by the save, so an entry that has arrived
+      // in the meantime wins over the made-up one.
+      await this.writeEncrypted(DOCUMENT_INDEX, withThem).catch((e) =>
+        console.warn('[VaultService] Could not save the entries of the unlisted documents:', e),
+      );
+    }
+    this.recoveredIndex.set({ fromCopy: true, addedDocuments: added.length, indexIntact: true });
+    return withThem;
   }
 
   /** Whether this session has read the document index: from then on the app holds it. */
@@ -3172,8 +3496,16 @@ export class VaultService {
    * Set when the document index was lost or damaged and had to be put together
    * again while opening the vault: whether an earlier copy of it was there, and
    * how many documents were found that it did not list. Those have made-up names.
+   *
+   * Also set, with `indexIntact`, when the index was sound and only lacked
+   * entries for documents in `docs/`: nothing was lost but their names, folders
+   * and tags, and `fromCopy` is true as there was an index to add them to.
    */
-  readonly recoveredIndex = signal<{ fromCopy: boolean; addedDocuments: number } | null>(null);
+  readonly recoveredIndex = signal<{
+    fromCopy: boolean;
+    addedDocuments: number;
+    indexIntact?: true;
+  } | null>(null);
 
   /**
    * Replaces a missing (`damaged` null) or damaged `manifest.enc` with the
@@ -3195,10 +3527,12 @@ export class VaultService {
       addedDocuments,
     });
     if (!this.isReadOnly()) {
-      if (damaged?.byteLength) await setAside(dir, file, damaged);
-      const sealed = await cipher.sealJson(purposeOfFile(file), file, manifest);
-      const target = await dir.getFileHandle(file, { create: true });
-      await this.#writeBytesRaw(target, new Uint8Array(sealed));
+      await this.#writeLock.run(async () => {
+        if (damaged?.byteLength) await setAside(dir, file, damaged);
+        const sealed = await cipher.sealJson(purposeOfFile(file), file, manifest);
+        const target = await dir.getFileHandle(file, { create: true });
+        await this.#writeBytesRaw(target, new Uint8Array(sealed));
+      });
     }
     this.#indexRead = true;
     this.recoveredIndex.set({ fromCopy, addedDocuments });
@@ -3269,7 +3603,7 @@ export class VaultService {
   /**
    * Restores a missing encrypted JSON file from a write that was cut short
    * between deleting the old file and renaming the new one, as
-   * {@link #recoverVaultJsonFromTemp} does for `vault.json`.
+   * {@link #recoverLostVaultJson} does for `vault.json`.
    *
    * The newest temporary that decrypts as this very file is complete and ours;
    * any other is ignored. Returns its bytes, or null when there is none. A
@@ -3312,8 +3646,20 @@ export class VaultService {
   async #removeStaleTemps(file: string): Promise<void> {
     // Another write may be about to rename its own temporary.
     if (this.#writesInFlight > 1) return;
+    await this.#removeTempsOlderThan(this.vault()!.dir!.handle, file);
+  }
+
+  /**
+   * Deletes the temporaries of `file` in `dir` that are older than the file.
+   * Best effort, and nothing is removed while the file itself is missing.
+   *
+   * For `vault.json` this is more than tidiness. A temporary holds the key
+   * slots as they were when its write was cut short. Should `vault.json` go
+   * missing later, an old one would be taken for it, and a passphrase replaced
+   * since would open the vault again.
+   */
+  async #removeTempsOlderThan(dir: FileSystemDirectoryHandle, file: string): Promise<void> {
     try {
-      const dir = this.vault()!.dir!.handle;
       const temps = await this.#tempsOf(dir, file);
       if (!temps.length) return;
       const { lastModified } = await (await dir.getFileHandle(file, { create: false })).getFile();
@@ -3342,16 +3688,22 @@ export class VaultService {
       const dir = this.vault()!.dir!.handle;
       const mine = await cipher.sealJson(purposeOfFile(file), file, data);
       const isIndex = file === DOCUMENT_INDEX;
-      const enc = isIndex ? await this.#withEntriesOnDisk(dir, cipher, mine) : mine;
-      const encHandle = await dir.getFileHandle(file, { create: true });
-      const bytes = new Uint8Array(enc);
-      await this.#writeBytesRaw(encHandle, bytes);
-      if (isIndex) {
-        this.#indexRead = true;
-        this.#indexSaved = enc === mine ? bytes : null;
-        // Only now that the file itself is complete: one of the two always is.
-        await this.#copyIndex(dir, bytes);
-      }
+      const write = async () => {
+        const enc = isIndex ? await this.#withEntriesOnDisk(dir, cipher, mine) : mine;
+        const encHandle = await dir.getFileHandle(file, { create: true });
+        const bytes = new Uint8Array(enc);
+        await this.#writeBytesRaw(encHandle, bytes);
+        if (isIndex) {
+          this.#indexRead = true;
+          this.#indexSaved = enc === mine ? bytes : null;
+          // Only now that the file itself is complete: one of the two always is.
+          await this.#copyIndex(dir, bytes);
+        }
+      };
+      // The index is read, merged and written back. A sync that merges it at
+      // the same time must not get in between, or one of the two writes would
+      // be without what the other added.
+      await (isIndex ? this.#writeLock.run(write) : write());
       await this.#removeStaleTemps(file);
     } finally {
       this.#writesInFlight--;
@@ -3447,7 +3799,8 @@ export class VaultService {
   ): Promise<void> {
     try {
       const healer = new SyncConflictHealer(new ManifestMerger(cipher, ownerKey, this.#mergeFork));
-      const { healed, unreconciled } = await healer.heal(handle);
+      // It reads the indexes and `vault.json`, merges and writes them back.
+      const { healed, unreconciled } = await this.#writeLock.run(() => healer.heal(handle));
       if (healed.length) {
         console.info('[VaultService] Reconciled external-sync conflict copies:', healed);
       }

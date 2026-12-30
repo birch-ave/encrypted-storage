@@ -25,7 +25,7 @@ export type { InviteView, JoinKeyView } from './lib/vault.service';
 // Format 4 crypto: errors the app may want to tell apart, and the KDF cost
 // (tests provide a tiny one).
 export { VaultCipherError } from './lib/crypto/vault-cipher';
-export { VAULT_KDF_PARAMS, DEFAULT_ARGON2 } from './lib/crypto/passphrase-kdf';
+export { VAULT_KDF_PARAMS, DEFAULT_ARGON2, KeyDerivationError } from './lib/crypto/passphrase-kdf';
 export type { Argon2Params } from './lib/crypto/passphrase-kdf';
 
 // Vault sharing.
@@ -119,15 +119,26 @@ export {
   NativeWritableStream,
 } from './lib/storage/providers/native/native-fs-handle';
 export type { NativeFs, NativeDirEntry } from './lib/storage/providers/native/native-fs';
+export { FileTooLargeError } from './lib/storage/providers/native/native-fs';
 export { VAULT_COPIES_DIR } from './lib/recovery/vault-copies';
-export { createCapacitorFs } from './lib/storage/providers/native/capacitor-fs';
-export type { AtomicReplace, CapacitorFilesystemPlugin } from './lib/storage/providers/native/capacitor-fs';
+export { createCapacitorFs, atomicFileExtras } from './lib/storage/providers/native/capacitor-fs';
+export type {
+  AtomicFilePlugin,
+  AtomicReplace,
+  CapacitorFilesystemPlugin,
+  CapacitorFsExtras,
+} from './lib/storage/providers/native/capacitor-fs';
 export { electronFs, isElectronFsAvailable } from './lib/storage/providers/native/electron-fs';
 export type { NativeFsBridge } from './lib/storage/providers/native/electron-fs';
 export { GoogleStorageProvider } from './lib/storage/providers/google/google-storage.provider';
 export { GDriveApiService } from './lib/storage/providers/google/gdrive-api.service';
 export type { DriveFile, DrivePermission } from './lib/storage/providers/google/gdrive-api.service';
-export { DriveAccessRevokedError } from './lib/storage/providers/google/gdrive-api.service';
+export {
+  DriveAccessRevokedError,
+  DriveApiError,
+  DriveFolderTrashedError,
+} from './lib/storage/providers/google/gdrive-api.service';
+export { OneDriveApiError } from './lib/storage/providers/onedrive/onedrive-api.service';
 export {
   GDriveAuthService,
   GDRIVE_CONFIG,

@@ -1,6 +1,11 @@
 import { CryptoService } from '@birch-ave/encrypted-storage/local-file-vault';
 import { signValue, type OwnerPrivateKey, isOwnerPublicKey } from '../crypto/owner-signature';
-import { deriveArgon2Kek, isAcceptableArgon2, type Argon2Params } from '../crypto/passphrase-kdf';
+import {
+  deriveArgon2Kek,
+  isAcceptableArgon2,
+  KeyDerivationError,
+  type Argon2Params,
+} from '../crypto/passphrase-kdf';
 import {
   LiveKeySlot,
   LivePassphraseKeySlot,
@@ -168,7 +173,13 @@ export async function createRecipientSlot(
  *
  * "Wrong" is what AES-GCM's authentication tag says: a bad KEK cannot forge
  * one, so a failed decrypt is a definitive answer, not an error worth
- * propagating — the caller is walking a list of slots.
+ * propagating — the caller is walking a list of slots. A slot whose salt or
+ * envelopes cannot be read is damaged and opens with no passphrase, so it is
+ * `null` as well.
+ *
+ * A key that could not be derived at all is not an answer about the
+ * passphrase: `KeyDerivationError` goes to the caller, who must not report it
+ * as a wrong passphrase.
  */
 export async function unwrapWithPassphrase(
   crypto: CryptoService,
@@ -182,7 +193,8 @@ export async function unwrapWithPassphrase(
     const signingKey = JSON.parse(new TextDecoder().decode(await crypto.decryptBytes(slot.wrappedSigningKey, kek)));
     if (!isOwnerPublicKey(signingKey) || typeof (signingKey as OwnerPrivateKey).d !== 'string') return null;
     return { rawDek, signingKey: signingKey as OwnerPrivateKey };
-  } catch {
+  } catch (e) {
+    if (e instanceof KeyDerivationError) throw e;
     return null;
   }
 }

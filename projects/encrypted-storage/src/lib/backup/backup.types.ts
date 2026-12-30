@@ -36,6 +36,18 @@ export interface BackupManifest {
   backupType: string;
   files: Record<string, BackupFileEntry>;
   lastSyncedAt: string;
+  /**
+   * When a run of this engine first found each folder of the vault's trash, in
+   * ms, by the folder's name. A folder is only purged a full retention period
+   * after that, whatever its name says; see `BackupEngine.#purgeTrash`.
+   */
+  trashSeen?: Record<string, number>;
+  /**
+   * The ids of documents the user kept in a mass deletion (`massDeletion:
+   * 'keep'`) whose entries have not come back in both copies of the index yet.
+   * Kept across runs, so the answer holds when a run ends before the index.
+   */
+  revive?: string[];
 }
 
 export interface BackupFileEntry {
@@ -89,7 +101,9 @@ export interface BackupResult {
    * Not an error — the run completed and nothing in the vault was lost. It is
    * recorded because the alternative is a silent overwrite that reads as a
    * clean backup, and in a shared vault that is somebody else's edit going
-   * missing.
+   * missing. The backup's copy is kept in the vault's local trash
+   * ({@link VAULT_TRASH_DIR}) under the same path, except by a one-way mirror,
+   * and the run does not count as a clean one.
    */
   conflicts: string[];
   errors: string[];
@@ -122,9 +136,13 @@ export interface BackupResult {
 /**
  * What a run does with a mass deletion found in the backup.
  *
- * - `hold` (the default): nothing; the paths are reported in `held`.
+ * - `hold` (the default): nothing; the paths are reported in `held`, and the
+ *   indexes wait as well, so no document leaves the list before the user answered.
  * - `apply`: carry them into the vault (into its trash, like any deletion).
- * - `keep`: keep the vault's copies and put them back into the backup.
+ *   Only the deletions an index marks: a file that is merely missing from the
+ *   backup is put back there, as in any other run.
+ * - `keep`: keep the vault's copies, put them back into the backup, and bring
+ *   their entries in the index back on every device.
  */
 export type MassDeletionChoice = 'hold' | 'apply' | 'keep';
 
@@ -134,7 +152,8 @@ export interface SyncRunOptions {
 
 /**
  * The vault folder where a run puts files it removes because the backup no
- * longer has them, or overwrites with the backup's copy. One subfolder per run,
+ * longer has them, or overwrites with the backup's copy, and backup copies it
+ * replaced with the vault's (`BackupResult.conflicts`). One subfolder per run,
  * named by its start time in ms. The dot keeps it out of every walk
  * (`isExternalSyncArtifact`), so it is never backed up.
  */

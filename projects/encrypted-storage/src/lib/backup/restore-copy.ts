@@ -14,6 +14,39 @@ function copyOrder(name: string, entry: FileSystemHandle): number {
 }
 
 /**
+ * The file's bytes, all of them: as many as the backup's listing says it has.
+ *
+ * A download that was cut short ends without an error on some connections, and
+ * the write check further down only compares what was written with what
+ * arrived. The short file would then pass as restored. Two more tries cover a
+ * connection that dropped, and a file that changed between listing and
+ * download; after that the restore stops, and nothing short is written.
+ *
+ * Each try looks the file up again in `src`: a cloud handle answers with the size
+ * it had when it was listed, however old that is.
+ */
+async function downloadWhole(
+  src: FileSystemDirectoryHandle,
+  listed: FileSystemFileHandle,
+  listedSize: number,
+  path: string,
+): Promise<ArrayBuffer> {
+  let handle = listed;
+  let expected = listedSize;
+  for (let attempt = 0; ; attempt++) {
+    const data = await (await handle.getFile()).arrayBuffer();
+    if (data.byteLength === expected) return data;
+    if (attempt === 2) {
+      throw new Error(
+        `"${path}" did not arrive whole: ${data.byteLength} of ${expected} bytes. Try the restore again.`,
+      );
+    }
+    handle = await src.getFileHandle(listed.name, { create: false });
+    expected = (await readFileInfo(handle)).size;
+  }
+}
+
+/**
  * Copies a backup into a new local vault and returns the manifest entries that
  * describe the result.
  *
@@ -66,7 +99,7 @@ export async function copyBackupIntoVault(
 
     const srcHandle = entry as FileSystemFileHandle;
     const backupInfo = await readFileInfo(srcHandle);
-    const data = await (await srcHandle.getFile()).arrayBuffer();
+    const data = await downloadWhole(src, srcHandle, backupInfo.size, path);
     await write(await dst.getFileHandle(name, { create: true }), data);
 
     // What is left here are the per-device token files. Still copied, as

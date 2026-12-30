@@ -358,6 +358,99 @@ describe('ManifestMerger', () => {
       expect(result.items[0].deletedAt).toBe('2024-02-01');
     });
 
+    describe('a document the user brought back', () => {
+      const deleted = { id: 'x', name: 'gone', updatedAt: '2024-02-01', deletedAt: '2024-02-01T00:00:00.000Z' };
+      const index = (...items: object[]) => encryptJson({ version: 1, items });
+      const merged = async (a: ArrayBuffer, b: ArrayBuffer) =>
+        (await decryptJson(await merger.merge('manifest.enc', a, b))).items[0];
+
+      it('wins over the deletion it was brought back from, whichever side has it', async () => {
+        const live = { id: 'x', name: 'back', updatedAt: '2024-03-01', restoredAt: '2024-03-01T00:00:00.000Z' };
+
+        for (const [a, b] of [
+          [live, deleted],
+          [deleted, live],
+        ]) {
+          const result = await merged(await index(a), await index(b));
+          expect(result.deletedAt).toBeUndefined();
+          expect(result.name).toBe('back');
+        }
+      });
+
+      it('stays deleted when it was deleted again after that', async () => {
+        const live = { id: 'x', name: 'back', updatedAt: '2024-03-01', restoredAt: '2024-03-01T00:00:00.000Z' };
+        const again = { ...live, updatedAt: '2024-04-01', deletedAt: '2024-04-01T00:00:00.000Z' };
+
+        expect((await merged(await index(live), await index(again))).deletedAt).toBe(again.deletedAt);
+        expect((await merged(await index(again), await index(live))).deletedAt).toBe(again.deletedAt);
+      });
+
+      it('stays deleted when it was deleted again by a clock that is behind', async () => {
+        const live = { id: 'x', name: 'back', updatedAt: '2024-03-02', restoredAt: '2024-03-02T00:00:00.000Z' };
+        const again = { ...live, updatedAt: '2024-03-01', deletedAt: '2024-03-01T00:00:00.000Z' };
+
+        expect((await merged(await index(live), await index(again))).deletedAt).toBe(again.deletedAt);
+        expect((await merged(await index(again), await index(live))).deletedAt).toBe(again.deletedAt);
+        // Also after a merge with the first deletion, by a clock further ahead.
+        const both = await merged(await index(again), await index({ ...deleted, updatedAt: '2024-05-01' }));
+        expect((await merged(await index(both), await index(live))).deletedAt).toBeDefined();
+        // And the user can still keep it once more.
+        const kept = await decryptJson(
+          await merger.mergeReviving('manifest.enc', await index(live), await index(again), new Set(['x'])),
+        );
+        expect(kept.items[0].deletedAt).toBeUndefined();
+        expect((await merged(await index(kept.items[0]), await index(again))).deletedAt).toBeUndefined();
+      });
+
+      it('is not brought back by a copy that merely still lists it', async () => {
+        const stale = { id: 'x', name: 'old', updatedAt: '2024-05-01' };
+        expect((await merged(await index(stale), await index(deleted))).deletedAt).toBe(deleted.deletedAt);
+      });
+
+      it('keeps restoredAt through a later edit on a device that never saw the deletion', async () => {
+        const live = { id: 'x', name: 'back', updatedAt: '2024-03-01', restoredAt: '2024-03-01T00:00:00.000Z' };
+        const edited = { id: 'x', name: 'renamed', updatedAt: '2024-06-01' };
+
+        const result = await merged(await index(live), await index(edited));
+        expect(result.name).toBe('renamed');
+        expect(result.restoredAt).toBe(live.restoredAt);
+        // So the device that deleted it still loses to it.
+        const everywhere = await merged(await index(result), await index(deleted));
+        expect(everywhere.deletedAt).toBeUndefined();
+      });
+
+      it('mergeReviving brings the named documents back, and only those', async () => {
+        const other = { id: 'y', name: 'also gone', updatedAt: '2024-02-01', deletedAt: '2024-02-01T00:00:00.000Z' };
+        const mine = await index({ id: 'x', name: 'mine', updatedAt: '2024-01-01' }, other);
+        const theirs = await index(deleted, other);
+
+        const result = await decryptJson(await merger.mergeReviving('manifest.enc', mine, theirs, new Set(['x'])));
+
+        const byId = Object.fromEntries(result.items.map((i: any) => [i.id, i]));
+        expect(byId['x'].deletedAt).toBeUndefined();
+        expect(byId['x'].name).toBe('mine');
+        expect(byId['x'].restoredAt > deleted.deletedAt).toBe(true);
+        expect(byId['y'].deletedAt).toBe(other.deletedAt);
+      });
+
+      it('mergeReviving brings back a document both copies mark as deleted', async () => {
+        const ahead = { ...deleted, deletedAt: '2999-01-01T00:00:00.000Z' };
+
+        const result = await decryptJson(
+          await merger.mergeReviving('manifest.enc', await index(deleted), await index(ahead), new Set(['x'])),
+        );
+
+        expect(result.items[0].deletedAt).toBeUndefined();
+        // Later than a deletion stamped by a clock that ran ahead.
+        expect(result.items[0].restoredAt > ahead.deletedAt).toBe(true);
+      });
+
+      it('mergeReviving refuses anything but the document index', async () => {
+        const assets = await encryptJson({ version: 1, assets: [] }, 'assets.enc');
+        await expect(merger.mergeReviving('assets.enc', assets, assets, new Set(['x']))).rejects.toThrow();
+      });
+    });
+
     it('keeps a tombstone that arrives from the backup side', async () => {
       const primary = await encryptJson({
         version: 2,

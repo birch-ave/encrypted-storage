@@ -1,6 +1,11 @@
 import { CryptoService, type AesGcmEnvelope } from '@birch-ave/encrypted-storage/local-file-vault';
 import { canonicalJson } from '../crypto/owner-signature';
-import { deriveArgon2Kek, isAcceptableArgon2, type Argon2Params } from '../crypto/passphrase-kdf';
+import {
+  deriveArgon2Kek,
+  isAcceptableArgon2,
+  KeyDerivationError,
+  type Argon2Params,
+} from '../crypto/passphrase-kdf';
 import { toBytes } from '../crypto/vault-cipher';
 
 /**
@@ -136,6 +141,9 @@ export async function createRecipientKey(
 /**
  * A stored recipient key, opened, or null when the passphrase is
  * wrong (AES-GCM says so) or the stored cost is out of bounds.
+ *
+ * Throws `KeyDerivationError` when the key could not be derived at all, which
+ * says nothing about the passphrase.
  */
 export async function openRecipientKey(
   cryptoService: CryptoService,
@@ -148,7 +156,8 @@ export async function openRecipientKey(
     const jwk = JSON.parse(new TextDecoder().decode(await cryptoService.decryptBytes(stored.wrappedPrivateKey, kek)));
     if (!sameRecipientKey(jwk, stored.publicKey) || typeof jwk.d !== 'string') return null;
     return { stored, privateKey: await importPrivate(jwk), kek };
-  } catch {
+  } catch (e) {
+    if (e instanceof KeyDerivationError) throw e;
     return null;
   }
 }

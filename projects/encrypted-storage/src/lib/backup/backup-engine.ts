@@ -57,12 +57,51 @@ export interface FileMerger {
   deletedDocuments?(manifestData: ArrayBuffer): Promise<Set<string>>;
   /** Whether the backup's copy of an index lists something the vault's does not. */
   lacksEntries?(path: string, primaryData: ArrayBuffer, backupData: ArrayBuffer): Promise<boolean>;
+  /**
+   * Like `merge` for the document index, but the documents `documentIds` names
+   * come back when either copy marks them as deleted: the user chose to keep
+   * them. Without it, kept documents stay marked as deleted.
+   */
+  mergeReviving?(
+    path: string,
+    primaryData: ArrayBuffer,
+    backupData: ArrayBuffer,
+    documentIds: ReadonlySet<string>,
+  ): Promise<ArrayBuffer>;
 }
+
+/**
+ * Runs a task while nothing else reads a file of the vault in order to write it
+ * back; see `VaultWriteLock`. Not reentrant.
+ */
+export type WriteLock = <T>(task: () => Promise<T>) => Promise<T>;
 
 /** The document index, whose entries say which documents were deleted. */
 const DOCUMENT_INDEX = 'manifest.enc';
 
 const DOCUMENT = /^docs\/([^/]+)\.enc$/;
+
+/**
+ * The backup's `vault.json` does not check out, and may not hold the key the
+ * vault uses now. What came after it in the run could be under a key the backup
+ * has no copy of, so the run ends.
+ */
+class DescriptorRejectedError extends Error {}
+
+/**
+ * Whether `mine`, a `vault.json`, holds the key that `theirs` names: as its
+ * current one (`same`), or also as a retired one (`any`). Nothing in `theirs` is
+ * trusted for more than this; one that cannot be read names no known key.
+ */
+function knowsKeyOf(mine: ArrayBuffer, theirs: ArrayBuffer): { same: boolean; any: boolean } {
+  try {
+    const [a, b] = [mine, theirs].map((data) => JSON.parse(new TextDecoder().decode(data)));
+    const same = typeof b.keyId === 'string' && a.keyId === b.keyId;
+    return { same, any: same || !!a.retiredKeys?.some((k: { id: string }) => k.id === b.keyId) };
+  } catch {
+    return { same: false, any: false };
+  }
+}
 
 /** The vault's copy of a file must not be copied over the backup's. */
 class UnfitForBackupError extends Error {
@@ -78,6 +117,18 @@ class UnfitForBackupError extends Error {
 
 /** `vault.json` did not reach the backup, so nothing after it may. */
 class DescriptorNotWrittenError extends Error {}
+
+/**
+ * The backup's copy of an index starts like a vault file but does not open with
+ * this device's keys. It may be under a key that has not arrived here yet, so it
+ * is not ours to replace.
+ */
+class UnreadableBackupCopyError extends Error {
+  constructor(path: string, options?: ErrorOptions) {
+    super(`The backup's "${path}" does not open with this device's keys`, options);
+    this.name = 'UnreadableBackupCopyError';
+  }
+}
 
 /**
  * The order a run handles paths in: `vault.json`, then the documents, then the
@@ -135,6 +186,18 @@ export class BackupEngine {
      * local-folder mirror, which never pulls.
      */
     private verifier?: FileVerifier,
+    /**
+     * Makes reading an index of the vault, merging it and writing it back one
+     * step with respect to the app's own saves. Without one the two can
+     * overlap, which only tests may accept.
+     */
+    private lock?: WriteLock,
+    /**
+     * Stores the manifest while a run is still going. Used for the user's answer
+     * to a mass deletion, which must hold even when the app is closed during the
+     * run. The caller stores the manifest after every run anyway.
+     */
+    private storeManifest?: (manifest: BackupManifest) => Promise<void>,
   ) {}
 
   /** This run's listing of the backup. */
@@ -146,8 +209,8 @@ export class BackupEngine {
   #trashStamp = '';
   /** What this run does with deletions found in the backup. */
   #deletionChoice: MassDeletionChoice = 'apply';
-  /** True when the user themselves asked for the backup's deletions to be carried over. */
-  #deletionsConfirmed = false;
+  /** The documents this run kept although the backup had lost them, by the user's choice. */
+  #kept = new Set<string>();
 
   /**
    * Runs a full backup cycle and returns the result. `onProgress` is called once
@@ -195,6 +258,8 @@ export class BackupEngine {
 
     this.#backupFiles = backupMap;
     this.#deleted = await this.#readDeletions(allPaths, primaryMap, backupMap);
+    // Documents an earlier run kept whose entries did not get back into the index then.
+    this.#kept = await this.#stillKept(primaryMap, backupMap);
 
     // Deletions made in the backup, counted before any is applied. Too many at
     // once is what an emptied, swapped or vandalised backup folder looks like,
@@ -209,7 +274,20 @@ export class BackupEngine {
       ? (opts.massDeletion ?? 'hold')
       : 'apply';
 
-    this.#deletionsConfirmed = opts.massDeletion === 'apply';
+    // Documents the user keeps come back in the index as well; see `#syncFile`'s
+    // start. Noted and stored before the first upload: once the files are back,
+    // nothing but this note tells the next run that the index is wrong.
+    if (this.#deletionChoice === 'keep') {
+      for (const path of allPaths) {
+        const doc = DOCUMENT.exec(path);
+        if (doc && primaryMap.has(path) && !backupMap.has(path) && this.manifest.files[path]) {
+          this.#kept.add(doc[1]);
+        }
+      }
+    }
+    if (this.#kept.size) this.manifest.revive = [...this.#kept];
+    else delete this.manifest.revive;
+    if (this.#deletionChoice === 'keep') await this.#storeAnswer();
 
     const total = allPaths.length;
     let done = 0;
@@ -223,10 +301,19 @@ export class BackupEngine {
           await this.#repairFromBackup(path, primaryMap.get(path)!, backupMap.get(path), e, result);
         } else {
           console.error(`[BackupEngine] Error backing up "${path}":`, e);
-          result.errors.push(path);
+          // Not a failure of the run: the backup's copy is one this device must not touch.
+          if (e instanceof UnreadableBackupCopyError || e instanceof DescriptorRejectedError) {
+            result.rejected.push(path);
+          } else result.errors.push(path);
           // The files after it may be under a key that the backup's vault.json does not
           // hold, because the vault's did not arrive or the two cannot be merged.
-          if (e instanceof DescriptorNotWrittenError || e instanceof VaultKeyMismatchError) break;
+          if (
+            e instanceof DescriptorNotWrittenError ||
+            e instanceof DescriptorRejectedError ||
+            e instanceof VaultKeyMismatchError
+          ) {
+            break;
+          }
         }
       }
       onProgress?.({ done: ++done, total });
@@ -234,8 +321,10 @@ export class BackupEngine {
 
     // Only a clean run counts as "synced": a run that failed on some paths
     // left them unbacked-up, and stamping it would show a fresh backup that
-    // is not one. Rejected and held paths are left unreconciled the same way.
-    if (!result.errors.length && !result.rejected.length && !result.damaged.length && !result.held.length) {
+    // is not one. Rejected and held paths are left unreconciled the same way,
+    // and a run that replaced a differing copy in the backup has that to report.
+    const unsettled = [result.errors, result.rejected, result.damaged, result.held, result.conflicts];
+    if (unsettled.every(paths => !paths.length)) {
       this.manifest.lastSyncedAt = new Date().toISOString();
     }
     return result;
@@ -302,14 +391,57 @@ export class BackupEngine {
       DOCUMENT.test(p) && !!this.manifest.files[p] && primaryMap.has(p) !== backupMap.has(p);
     if (!paths.some(oneSided)) return deleted;
     for (const index of [primaryMap.get(DOCUMENT_INDEX), backupMap.get(DOCUMENT_INDEX)]) {
-      if (!index) continue;
-      try {
-        for (const id of await this.merger.deletedDocuments(await index.getData())) deleted.add(id);
-      } catch (e) {
-        console.warn('[BackupEngine] An index could not be read; its deletions are not carried over:', e);
-      }
+      for (const id of await this.#deletionsIn(index)) deleted.add(id);
     }
     return deleted;
+  }
+
+  /**
+   * The documents an earlier run kept (`BackupManifest.revive`) and that are
+   * still to come back in the index.
+   *
+   * One the user has deleted since is no longer among them: its file is gone
+   * from the vault, and the vault's own index marks it as deleted. Neither is
+   * one that both sides have lost, since its entry would name no file. The rest
+   * do not count as deleted in this run, whatever the backup's index says.
+   */
+  async #stillKept(
+    primaryMap: Map<string, FileSnapshot>,
+    backupMap: Map<string, FileSnapshot>,
+  ): Promise<Set<string>> {
+    const kept = new Set<string>();
+    let deletedHere: Set<string> | null = null;
+    for (const id of this.manifest.revive ?? []) {
+      const path = `docs/${id}.enc`;
+      if (!primaryMap.has(path)) {
+        if (!backupMap.has(path)) continue;
+        deletedHere ??= await this.#deletionsIn(primaryMap.get(DOCUMENT_INDEX));
+        if (deletedHere.has(id)) continue;
+      }
+      kept.add(id);
+      this.#deleted?.delete(id);
+    }
+    return kept;
+  }
+
+  /** The documents `index` marks as deleted: none when it is missing or cannot be read. */
+  async #deletionsIn(index: FileSnapshot | undefined): Promise<Set<string>> {
+    if (!index || !this.merger?.deletedDocuments) return new Set();
+    try {
+      return await this.merger.deletedDocuments(await index.getData());
+    } catch (e) {
+      console.warn('[BackupEngine] An index could not be read; its deletions are not carried over:', e);
+      return new Set();
+    }
+  }
+
+  /** Best effort: a device that cannot store it still puts the documents back in this run. */
+  async #storeAnswer(): Promise<void> {
+    try {
+      await this.storeManifest?.(this.manifest);
+    } catch (e) {
+      console.warn('[BackupEngine] The answer to a mass deletion could not be stored:', e);
+    }
   }
 
   /**
@@ -318,11 +450,17 @@ export class BackupEngine {
    * No vault ever deletes its index or its `vault.json`. Deleting a document
    * leaves a tombstone in the index, so one without it went missing some other
    * way: a virus scanner, a disk fault, an older copy of the folder put back.
+   * Nothing else in a vault is deleted through an index, so any other file that
+   * is missing was lost as well.
+   *
+   * An engine that cannot read an index has nothing to go by, and takes every
+   * missing file for a deleted one.
    */
   #wasDeleted(path: string): boolean {
     if (this.merger?.canMerge(path)) return false;
+    if (!this.#deleted) return true;
     const doc = DOCUMENT.exec(path);
-    return !doc || !this.#deleted || this.#deleted.has(doc[1]);
+    return !!doc && this.#deleted.has(doc[1]);
   }
 
   /** Returns the current backup manifest (for persistence). */
@@ -474,6 +612,34 @@ export class BackupEngine {
       return;
     }
 
+    const isIndex = path !== VAULT_DESCRIPTOR && !!this.merger?.canMerge(path);
+
+    // While deletions wait for the user, so do the indexes. The backup's index
+    // is what marks those documents as deleted, and merging it now would take
+    // them off the list before the user has answered.
+    if (isIndex && this.#deletionChoice === 'hold') return;
+
+    // The user kept documents that the backup's index marks as deleted. They
+    // come back in both copies of the index, also when the two are identical.
+    if (
+      path === DOCUMENT_INDEX &&
+      this.#kept.size &&
+      this.merger?.mergeReviving &&
+      primary?.size &&
+      backup?.size &&
+      !this.protectBackup
+    ) {
+      const remote = await backup.getData();
+      if (!(await this.#verifies(path, remote))) {
+        result.rejected.push(path);
+        return;
+      }
+      await this.#mergeFile(path, primary, backup, remote, result, this.#kept);
+      // Both copies of the index have them back now.
+      delete this.manifest.revive;
+      return;
+    }
+
     const primaryHash = primary ? await this.#hashIfChanged(primary, base, 'primary') : null;
     const backupHash = backup ? await this.#hashIfChanged(backup, base, 'backup') : null;
     const baseHash = base?.baseSha256 ?? null;
@@ -507,6 +673,10 @@ export class BackupEngine {
         // change is real and it is not in the backup.
         return;
       }
+      if (this.#isDescriptorWithCopy(path, backup)) {
+        await this.#reconcileDescriptor(path, primary!, backup!, result, 'reject');
+        return;
+      }
       const written = await this.#pushFile(path, primary!, !!backup);
       this.manifest.files[path] = {
         baseSha256: primaryHash,
@@ -524,10 +694,14 @@ export class BackupEngine {
         // One-way copy: the vault is the source of truth. The backup drifted
         // (edited or replaced externally) — restore it from primary rather than
         // pulling foreign content into the vault.
+        if (this.#isDescriptorWithCopy(path, backup)) {
+          await this.#reconcileDescriptor(path, primary!, backup!, result, 'replace');
+          return;
+        }
         await this.#restoreBackupCopy(path, primary!, primaryHash, true, result);
         return;
       }
-      await this.#applyRemote(path, primary, backup!, backupHash, result);
+      await this.#applyRemote(path, primary, backup!, backupHash, result, true);
       return;
     }
 
@@ -588,9 +762,10 @@ export class BackupEngine {
         await this.#restoreBackupCopy(path, primary, primaryHash, false, result);
         return;
       }
-      if (!this.#wasDeleted(path) && !this.#deletionsConfirmed) {
-        // Lost over there, not deleted: put it back. A reader, who cannot,
-        // keeps theirs, and the path stays pending.
+      if (!this.#wasDeleted(path)) {
+        // Lost over there, not deleted: put it back, whatever the user said
+        // about the deletions. They were asked about those an index proves. A
+        // reader, who cannot put it back, keeps theirs, and the path stays pending.
         if (!this.protectBackup) await this.#restoreBackupCopy(path, primary, primaryHash, false, result);
         return;
       }
@@ -622,6 +797,9 @@ export class BackupEngine {
       if (!this.protectPrimary && this.merger?.canMerge(path)) {
         const remote = await backup.getData();
         if (!(await this.#verifies(path, remote))) {
+          if (path === VAULT_DESCRIPTOR && !knowsKeyOf(await primary.getData(), remote).same) {
+            throw new DescriptorRejectedError('The vault.json in the backup does not check out');
+          }
           result.rejected.push(path);
           return;
         }
@@ -635,6 +813,17 @@ export class BackupEngine {
       // something outside the app edited the vault. The vault's copy still
       // wins, but the path is reported instead of quietly overwritten, so a
       // real conflict is visible rather than looking like a clean backup.
+      if (this.#isDescriptorWithCopy(path, backup)) {
+        await this.#reconcileDescriptor(path, primary, backup, result, 'replace');
+        return;
+      }
+      // A vault copy that does not open replaces nothing; see `#repairFromBackup`.
+      if (!(await this.#opens(path, await primary.getData()))) {
+        throw new UnfitForBackupError(path, 'damaged');
+      }
+      // The backup has no trash of its own, so the copy that is about to be
+      // replaced is kept in the vault's. A one-way mirror never writes there.
+      if (!this.protectPrimary && backup.size > 0) await this.#copyToTrash(path, await backup.getData());
       result.conflicts.push(path);
       const written = await this.#pushFile(path, primary, !!backup);
       const hash = primaryHash ?? await sha256Hex(await primary.getData());
@@ -668,6 +857,18 @@ export class BackupEngine {
    * not to recognize — falls through to the caller's per-file catch, which
    * records the path in `errors` and moves on. Failing loudly on one file beats
    * falling back to a silent overwrite.
+   *
+   * The vault's copy is read, merged and written in one step under the lock,
+   * with the backup's copy already downloaded: an app that saves the same file
+   * in between would otherwise lose what it just added. The upload follows
+   * outside the lock.
+   *
+   * A one-way mirror never writes to the vault. When the merge holds more than
+   * the vault's copy does, the mirror gets it and the path is reported in
+   * `damaged`: the vault is behind its own backup.
+   *
+   * `revive` names documents that come back although an index marks them as
+   * deleted; see `FileMerger.mergeReviving`.
    */
   async #mergeFile(
     path: string,
@@ -675,23 +876,33 @@ export class BackupEngine {
     backup: FileSnapshot,
     backupData: ArrayBuffer,
     result: BackupResult,
+    revive?: ReadonlySet<string>,
   ): Promise<void> {
-    const primaryData = await primary.getData();
-    const merged = await this.merger!.merge(path, primaryData, backupData);
-    const [mergedHash, primaryHash, backupHash] = await Promise.all([
-      sha256Hex(merged),
-      sha256Hex(primaryData),
-      sha256Hex(backupData),
-    ]);
+    const backupHash = await sha256Hex(backupData);
+    const local = await this.#locked(async () => {
+      const primaryData = await primary.getData();
+      const merged = revive?.size
+        ? await this.merger!.mergeReviving!(path, primaryData, backupData, revive)
+        : await this.merger!.merge(path, primaryData, backupData);
+      const [mergedHash, primaryHash] = await Promise.all([sha256Hex(merged), sha256Hex(primaryData)]);
+      const differs = mergedHash !== primaryHash;
+      const written =
+        differs && !this.protectPrimary ? await this.#writeFile(this.primaryDir, path, merged, true) : primary;
+      return { merged, mergedHash, differs, written };
+    });
+    const { merged, mergedHash } = local;
 
-    const writePrimary = mergedHash !== primaryHash;
+    const writePrimary = local.differs && !this.protectPrimary;
     const writeBackup = mergedHash !== backupHash;
-    const primaryWrite = writePrimary
-      ? await this.#writeFile(this.primaryDir, path, merged, true)
-      : primary;
-    const backupWrite = writeBackup
-      ? await this.#writeFile(this.backupDir, path, merged, true)
-      : backup;
+    const primaryWrite = local.written;
+    const backupWrite = writeBackup ? await this.#writeMerged(path, merged) : backup;
+
+    if (local.differs && this.protectPrimary) {
+      // No base: the two still differ, and the next run has to see that.
+      result.damaged.push(path);
+      if (writeBackup) result.pushed.push(path);
+      return;
+    }
 
     this.manifest.files[path] = {
       baseSha256: mergedHash,
@@ -704,6 +915,86 @@ export class BackupEngine {
     else if (writeBackup) result.pushed.push(path);
   }
 
+  /** Uploads a merge. A `vault.json` that does not arrive ends the run, like one that was pushed. */
+  async #writeMerged(path: string, merged: ArrayBuffer): Promise<WriteResult> {
+    try {
+      return await this.#writeFile(this.backupDir, path, merged, true);
+    } catch (e) {
+      if (path !== VAULT_DESCRIPTOR) throw e;
+      throw new DescriptorNotWrittenError('vault.json could not be written to the backup', { cause: e });
+    }
+  }
+
+  #locked<T>(task: () => Promise<T>): Promise<T> {
+    return this.lock ? this.lock(task) : task();
+  }
+
+  /** True for `vault.json` when the backup holds a copy that the vault's can be merged with. */
+  #isDescriptorWithCopy(path: string, backup: FileSnapshot | undefined): boolean {
+    return path === VAULT_DESCRIPTOR && !!backup && backup.size > 0 && !!this.merger?.canMerge(path);
+  }
+
+  /**
+   * Brings the vault's `vault.json` and the backup's together, where the vault's
+   * would otherwise be copied over it.
+   *
+   * The two can be generations apart. A vault folder that was put back from an
+   * older copy holds a `vault.json` from before a key change, validly signed,
+   * while the backup holds the one with the current key. Copied over it, the
+   * older one would take the only wrapped copy of that key with it, and every
+   * document written since could never be opened again. Merged, the later
+   * generation wins and the vault gets it (see `mergeVaultInfos`); two copies of
+   * one generation are unioned; two that cannot be merged end the run.
+   *
+   * A backup copy that fails verification is replaced by the vault's in a one-way
+   * mirror, which the vault alone writes (`replace`). In a two-way backup
+   * (`reject`, for a copy that is the one last synced) that takes proof: the
+   * vault's copy checks out, and it holds the key the backup's names, now or as a
+   * retired one. The replaced copy goes to the trash. Otherwise it may be the only
+   * one with a later key, so it is left alone and the run ends: what follows could
+   * be under a key that the backup then has no copy of.
+   */
+  async #reconcileDescriptor(
+    path: string,
+    primary: FileSnapshot,
+    backup: FileSnapshot,
+    result: BackupResult,
+    unverified: 'reject' | 'replace',
+  ): Promise<void> {
+    if (!(await this.#opens(path, await primary.getData()))) {
+      throw new UnfitForBackupError(path, 'damaged');
+    }
+    const theirs = await backup.getData();
+    if (!(await this.#verifies(path, theirs))) {
+      if (unverified === 'reject') {
+        const mine = await primary.getData();
+        if (!knowsKeyOf(mine, theirs).any || !(await this.#verifiesForSure(path, mine))) {
+          throw new DescriptorRejectedError('The vault.json in the backup does not check out');
+        }
+        await this.#copyToTrash(path, theirs);
+      }
+      await this.#restoreBackupCopy(path, primary, null, true, result);
+      return;
+    }
+    await this.#mergeFile(path, primary, backup, theirs, result);
+  }
+
+  /** The file at `path` under `rootDir` as it is now, or null when it is not there. */
+  async #snapshot(rootDir: FileSystemDirectoryHandle, path: string): Promise<FileSnapshot | null> {
+    const parts = path.split('/');
+    const fileName = parts.pop()!;
+    try {
+      let dir = rootDir;
+      for (const part of parts) dir = await dir.getDirectoryHandle(part, { create: false });
+      const handle = await dir.getFileHandle(fileName, { create: false });
+      const info = await this.#readFileInfo(handle);
+      return { path, ...info, getData: () => handle.getFile().then(f => f.arrayBuffer()) };
+    } catch (e) {
+      if ((e as { name?: unknown } | null)?.name === 'NotFoundError') return null;
+      throw e;
+    }
+  }
+
   /**
    * Brings the backup's copy of `path` into the vault, after checking it.
    *
@@ -713,6 +1004,12 @@ export class BackupEngine {
    * `#mergeFile`); a reader, who cannot write the merge back, takes the
    * owner's copy as it is. Any other file the vault has is moved into the
    * trash before the backup's copy replaces it.
+   *
+   * `primaryIsBase` says the vault's copy is the one last synced. A document
+   * is written once, so a backup copy that differs from it and fails the check
+   * is damaged, and the vault's copy replaces it. Nothing else is healed that
+   * way: an index or a `vault.json` that does not check out can be another
+   * device's, under a key this one has not got yet.
    */
   async #applyRemote(
     path: string,
@@ -720,10 +1017,19 @@ export class BackupEngine {
     backup: FileSnapshot,
     backupHash: string | null,
     result: BackupResult,
+    primaryIsBase = false,
   ): Promise<void> {
     const data = await backup.getData();
     if (!(await this.#verifies(path, data))) {
-      result.rejected.push(path);
+      const heal =
+        primaryIsBase && !!primary?.size && !this.protectBackup && DOCUMENT.test(path) &&
+        (await this.#verifiesForSure(path, await primary.getData()));
+      if (!heal) {
+        result.rejected.push(path);
+        return;
+      }
+      console.warn(`[BackupEngine] "${path}" is damaged in the backup — replacing it with the vault's copy.`);
+      await this.#restoreBackupCopy(path, primary!, null, true, result);
       return;
     }
 
@@ -735,7 +1041,19 @@ export class BackupEngine {
     }
     if (hasContent && !isIndex) await this.#copyToTrash(path, await primary!.getData());
 
-    const written = await this.#writeFile(this.primaryDir, path, data, !!primary);
+    // An index the vault did not have a moment ago: an app's save may have
+    // written one since. Then that is merged with, not replaced. A reader's
+    // vault takes the owner's copy as it is.
+    const written = !isIndex
+      ? await this.#writeFile(this.primaryDir, path, data, !!primary)
+      : await this.#locked(async () => {
+          const current = this.protectBackup ? null : await this.#snapshot(this.primaryDir, path);
+          return current?.size ? null : this.#writeFile(this.primaryDir, path, data, !!primary);
+        });
+    if (!written) {
+      await this.#mergeFile(path, (await this.#snapshot(this.primaryDir, path))!, backup, data, result);
+      return;
+    }
     this.manifest.files[path] = {
       baseSha256: backupHash ?? await sha256Hex(data),
       size: backup.size,
@@ -753,6 +1071,17 @@ export class BackupEngine {
       return true;
     } catch (e) {
       console.warn(`[BackupEngine] "${path}" in the backup failed verification and was not applied:`, e);
+      return false;
+    }
+  }
+
+  /** True only when there is a verifier and `data` passes it: proof that this copy is sound. */
+  async #verifiesForSure(path: string, data: ArrayBuffer): Promise<boolean> {
+    if (!this.verifier) return false;
+    try {
+      await this.verifier.verify(path, data);
+      return true;
+    } catch {
       return false;
     }
   }
@@ -789,18 +1118,41 @@ export class BackupEngine {
   /**
    * Deletes the trash folders of runs older than {@link TRASH_RETENTION_MS}.
    * Best effort: a trash that cannot be cleaned must not stop a backup.
+   *
+   * The trash is the only copy of what a run removed, and a clock can be
+   * wrong, so a folder's name alone does not make it old. It goes only when
+   * all of these say so: the run's time in its name, the time each file in it
+   * was written, and the time this engine first found it in an earlier run
+   * (`BackupManifest.trashSeen`). A folder made while the clock was set back
+   * therefore still gets its full time from the first run that sees it. And
+   * nothing goes while the clock is behind a time already recorded.
    */
   async #purgeTrash(): Promise<void> {
     try {
       const trash = await this.primaryDir.getDirectoryHandle(VAULT_TRASH_DIR, { create: false });
-      const cutoff = Date.now() - TRASH_RETENTION_MS;
-      const expired: string[] = [];
-      for await (const [name] of trash as unknown as AsyncIterable<[string, unknown]>) {
-        const stamp = Number(name);
-        if (Number.isFinite(stamp) && stamp < cutoff) expired.push(name);
+      const now = Date.now();
+      const cutoff = now - TRASH_RETENTION_MS;
+      const runs = new Map<string, FileSystemDirectoryHandle>();
+      for await (const [name, entry] of trash as unknown as AsyncIterable<[string, FileSystemHandle]>) {
+        if (entry.kind === 'directory' && Number.isFinite(Number(name))) {
+          runs.set(name, entry as FileSystemDirectoryHandle);
+        }
       }
-      for (const name of expired) {
+
+      const seen: Record<string, number> = {};
+      for (const name of runs.keys()) seen[name] = this.manifest.trashSeen?.[name] ?? now;
+      if (runs.size) this.manifest.trashSeen = seen;
+      else delete this.manifest.trashSeen;
+
+      const recorded = [...runs.keys()].map(Number).concat(Object.values(seen));
+      if (recorded.some(time => time > now)) return;
+
+      for (const [name, dir] of runs) {
+        if (Number(name) >= cutoff || seen[name] > cutoff) continue;
+        const files = await this.#walkAll(dir);
+        if (files.some(f => f.lastModified > cutoff)) continue;
         await trash.removeEntry(name, { recursive: true });
+        delete seen[name];
       }
     } catch (e) {
       if ((e as { name?: unknown } | null)?.name !== 'NotFoundError') {
@@ -886,8 +1238,15 @@ export class BackupEngine {
     const backup = this.#backupFiles.get(path);
     if (!backup?.size || !this.merger?.lacksEntries || !this.merger.canMerge(path)) return false;
     const theirs = await backup.getData();
-    // A backup copy that does not open has nothing to lose.
-    return this.merger.lacksEntries(path, data, theirs).catch(() => false);
+    try {
+      return await this.merger.lacksEntries(path, data, theirs);
+    } catch (e) {
+      // A copy that is not even a vault file has nothing to lose. One that is,
+      // and does not open, may be under a key another device moved the vault
+      // to: replacing it would take that device's entries with it.
+      if (!hasVaultFileHeader(theirs)) return false;
+      throw new UnreadableBackupCopyError(path, { cause: e });
+    }
   }
 
   /**
@@ -899,7 +1258,9 @@ export class BackupEngine {
    * So they do when the damage is not certain. A file that starts like a vault
    * file but does not open can be under a new key from another device whose
    * `vault.json` has not arrived yet, and a `vault.json` that fails can be from a
-   * newer LOX. Replacing either would undo that device's work.
+   * newer LOX. Replacing either would undo that device's work. A document is
+   * the exception when the backup still has the copy last synced, and that one
+   * opens: documents are written once, so the vault's copy can only be damaged.
    */
   async #repairFromBackup(
     path: string,
@@ -920,11 +1281,34 @@ export class BackupEngine {
       }
       const mine = await primary.getData();
       if (path === VAULT_DESCRIPTOR || hasVaultFileHeader(mine)) {
-        result.damaged.push(path);
+        // The exception is a document whose backup copy is the one last synced.
+        // Documents are written once, so no device has a newer version of it:
+        // the vault's copy is damaged, and the backup's is the document.
+        const base = this.manifest.files[path]?.baseSha256;
+        const isSyncedDocument =
+          DOCUMENT.test(path) && !!base && (await sha256Hex(data)) === base &&
+          (await this.#verifiesForSure(path, data));
+        if (!isSyncedDocument) {
+          result.damaged.push(path);
+          return;
+        }
+      }
+      // An index is replaced in one step with respect to the app's saves. One
+      // the app saved again since then is sound, and is merged with instead.
+      const replace = async (current: ArrayBuffer) => {
+        await this.#copyToTrash(path, current);
+        return this.#writeFile(this.primaryDir, path, data, true);
+      };
+      const written = !this.merger?.canMerge(path)
+        ? await replace(mine)
+        : await this.#locked(async () => {
+            const current = await primary.getData();
+            return (await this.#opens(path, current)) ? null : replace(current);
+          });
+      if (!written) {
+        await this.#mergeFile(path, primary, backup, data, result);
         return;
       }
-      await this.#copyToTrash(path, mine);
-      const written = await this.#writeFile(this.primaryDir, path, data, true);
       this.manifest.files[path] = {
         baseSha256: await sha256Hex(data),
         size: data.byteLength,
@@ -1035,6 +1419,16 @@ export class BackupEngine {
         const subFiles = await this.#walkDirectory(entry as FileSystemDirectoryHandle, path);
         files.push(...subFiles);
       }
+    }
+    return files;
+  }
+
+  /** Size and time of every file below `dir`, whatever its name. */
+  async #walkAll(dir: FileSystemDirectoryHandle): Promise<FileInfo[]> {
+    const files: FileInfo[] = [];
+    for await (const [, entry] of dir as unknown as AsyncIterable<[string, FileSystemHandle]>) {
+      if (entry.kind === 'file') files.push(await this.#readFileInfo(entry as FileSystemFileHandle));
+      else files.push(...(await this.#walkAll(entry as FileSystemDirectoryHandle)));
     }
     return files;
   }

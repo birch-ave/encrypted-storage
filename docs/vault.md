@@ -178,7 +178,11 @@ vault, purpose and identity.
   provider's desktop client), someone with write access can put an older signed
   `vault.json` in place while the vault is locked. The device pins the owner
   key, not the key generation, so it opens the older one, and what it writes
-  then is under a key that a since-revoked recipient may hold.
+  then is under a key that a since-revoked recipient may hold. A device that has
+  had the vault open notices when only `vault.json` was put back, since its copy
+  in `.lox-copies/` is then ahead of the file, and takes over what the copy has
+  (see [Damaged files](#damaged-files)). That covers a sync program or a restored
+  backup of the folder. It does not stop someone who puts back both files.
   There is deliberately no version counter: vaults are edited on several devices
   at once and merged, and a copy with a higher number but less in it would block
   that merge.
@@ -194,9 +198,10 @@ vault, purpose and identity.
   sealed with that DEK today. So a revoked recipient who can still *write* to
   the folder can plant or replace files that members accept. Take away their
   folder access when you revoke them.
-- **Descriptive fields after a repair.** When `metaSig` does not verify, the
-  owner's device signs the name, type, key id and retired keys as it finds them:
-  it has no other copy to compare with.
+- **Descriptive fields after a repair.** When `metaSig` does not verify and the
+  copy in `.lox-copies/` cannot stand in (see [Damaged files](#damaged-files)), the
+  owner's device signs the name, type, key id and retired keys as it finds them.
+  A backup has no `.lox-copies/`, so there it has no other copy to compare with.
 - **`version`** is not signed. Changing it only makes devices refuse to open the
   vault.
 - **Memory.** While a vault is unlocked, the raw DEK, the retired DEKs, the
@@ -233,10 +238,12 @@ vault, purpose and identity.
   <name>.enc          other app files          (purpose file)
   docs/<id>.enc       one file per document    (purpose doc)
   .lox-trash/         local trash of the sync engine; never backed up
+    <run>/<path>                  a file as it was at <vault>/<path>
   .lox-copies/        second copies of the key files; never backed up
     vault.json                    the same as <vault>/vault.json
     manifest.enc.<YYYY-MM-DD>     manifest.enc as last saved that day, seven at most
     share-key-<check code>.json   a recipient's share key; only on the recipient's device
+  <name>.tmp-<a>-<b>  a save that has not finished, next to the file it is for
 ```
 
 The files in `.lox-copies/` are byte for byte what the vault held: a copy of the
@@ -246,8 +253,57 @@ day is written after every save, once `manifest.enc` itself is complete. See
 
 What `manifest.enc` and `assets.enc` contain is up to the app; to the library
 they are encrypted, gzip-compressed UTF-8 JSON (see
-[Encrypted files](#encrypted-files)). Backups hold the same files under the same names.
-A backup that holds any other file is rejected on sync.
+[Encrypted files](#encrypted-files)). What the LOX app keeps in `manifest.enc` is in
+[The index of the LOX app](#the-index-of-the-lox-app). Backups hold the same files
+under the same names. A backup that holds any other file is rejected on sync.
+
+**Trash.** A sync that removes a file from the vault, or replaces one with the
+backup's copy, first puts the vault's file into `.lox-trash/<run>/<path>`. `<run>`
+is the time the run started, in milliseconds since 1970 as a decimal number, and
+`<path>` is where the file was: a document is at `.lox-trash/<run>/docs/<id>.enc`.
+The files are unchanged, so each decrypts as what it was at `<path>`. A run that
+replaces the backup's copy of a file with the vault's, because both had changed
+and they cannot be merged, puts the backup's copy there the same way. A later run
+deletes the folder of a run once it is 30 days old: by its name, by when a run
+first saw it, and by the modification time of every file in it. All three have to
+be that old, and nothing is deleted while the clock is behind any of them.
+Nothing else reads the trash.
+
+**Unfinished saves.** A file is saved by writing `<name>.tmp-<a>-<b>` next to it
+(two decimal numbers that only make the name unique) and then renaming that over
+`<name>`. A save that was cut short can leave the temporary file behind. It is
+either incomplete, and then does not open, or complete, and then it is `<name>`
+as it was about to be: it decrypts under the identity of `<name>`. On some phones
+the rename removes `<name>` first, so that after a cut the complete temporary
+file is the only one there is. LOX then puts it back for `vault.json`,
+`manifest.enc` and `assets.enc` when it next reads the file. A reader that finds
+an index missing takes the newest temporary file of it that opens: it is later
+than any copy in `.lox-copies/`. A missing `vault.json` is another matter: a
+temporary file left by an old save can hold a passphrase or a key that has been
+replaced since. LOX therefore [merges](#merging-two-copies-of-vaultjson) the copy
+in `.lox-copies/` with every complete temporary file, so that the later key and
+the later passphrase win, and removes temporary files older than `vault.json`
+after every save of it. A simpler reader takes the copy, which follows every
+change, and a temporary file only when there is no copy.
+
+**Conflict copies.** A program that syncs the folder itself, such as Syncthing,
+keeps the losing version of a file that changed on two devices as
+`<stem>.sync-conflict-<YYYYMMDD>-<HHMMSS>-<device><.ext>`. LOX names a damaged
+`vault.json` or `manifest.enc` it sets aside the same way, with `LOX` for the
+device (see [Damaged files](#damaged-files)). Such a file is unchanged but for its
+name: it decrypts under the identity of the file it is a copy of, so
+`docs/<id>.sync-conflict-….enc` as the document `<id>` and
+`manifest.sync-conflict-….enc` as `manifest.enc`.
+
+The desktop programs of cloud drives name theirs differently, by adding to the
+stem: ` (…)` (Dropbox: `manifest (Ann's conflicted copy 2026-09-02).enc`, in the
+user's language; Google Drive: `manifest (1).enc`), `[…]`, `-<COMPUTER>` in
+capitals (OneDrive: `manifest-DESKTOP-4KJ2L1M.enc`), ` <number>` (iCloud Drive),
+or a separator and text that says `conflict`. LOX takes such a name for a
+conflict copy only of `vault.json`, `manifest.enc`, `assets.enc` and a document
+whose `<id>` is a UUID. LOX merges the conflict copies of `vault.json` and the
+indexes into the file and then removes them. A copy that does not open is left
+where it is.
 
 ### vault.json
 
@@ -469,10 +525,16 @@ The same check and merge apply when a user restores a backup of a vault that is
 already on the device. Before the first unlock there, no owner key is pinned,
 and the one the local copy names is used.
 
+A sync never copies one `vault.json` over another. Where vault and backup differ,
+the two are merged by these rules, so a device that is behind takes the later
+generation from the backup and does not put its older one back.
+
 A backup that has lost `vault.json` is treated as a new, empty one. One that has
 lost only an index file (`manifest.enc`, `assets.enc`) gets it back: a vault
-never deletes its index, so its absence is not taken as a deletion unless the
-user confirms a mass deletion that includes it.
+never deletes its index, so its absence is never taken as a deletion. The same
+holds for every file but a document: only a document that an index marks as
+deleted (see [The index of the LOX app](#the-index-of-the-lox-app)) is removed
+from the other side, also when the user confirms a mass deletion.
 
 ### Compatibility
 
@@ -505,10 +567,14 @@ user confirms a mass deletion that includes it.
       `manifest.enc` decrypting under it. Otherwise refuse the file and leave
       it as it is.
    3. If anything changed, write the file back.
-4. Pin the owner key for `id` on the device.
+4. Pin the owner key for `id` on the device. The vault is open by now: when the
+   device's storage cannot be written, the unlock still succeeds.
 5. [Open the retired keys](#retired-keys-1) with the DEK and derive the subkeys.
 
-No slot opens: wrong passphrase.
+No slot opens: wrong passphrase. That is what a GCM failure says. When no key
+could be derived at all, for example because the device has no memory for
+Argon2id, nothing is known about the passphrase, and LOX reports that as an error
+of its own (`KeyDerivationError`).
 
 ### Unlocking as a recipient
 
@@ -536,16 +602,61 @@ header, and decrypt with the AAD above. On a GCM failure try the same purpose's
 subkey of each retired DEK, newest first. If none opens the file, it is
 corrupt, has been moved, or belongs to another vault.
 
+A retired key whose `wrappedDek` does not open under the current DEK is left out,
+and the rest are used: only the files written while that key was current are lost
+with it.
+
+The identity in the AAD is that of the place a file was written for, not of the
+name it has now. A copy of a file under another name, in `.lox-copies/`, in
+`.lox-trash/`, as a [conflict copy or an unfinished save](#folder-layout), opens
+under the identity of the original.
+
 ### Damaged files
 
-- **`vault.json`** that is missing, is not JSON or does not open and has an invalid
+- **`vault.json`** that is not JSON or does not open and has an invalid
   signature is replaced by `.lox-copies/vault.json`, if that one's signatures are
   valid. There is one copy only, and it follows every change: an older one would
   still open with a replaced passphrase.
-- **`manifest.enc`** that is missing or does not open is replaced by the newest copy
-  that does. Every document in `docs/` that this copy does not list, not even as
-  deleted, gets an entry with a made-up name and an `updatedAt` of 1970, so the
-  real entry wins should it turn up.
+- **`vault.json`** that is missing is put together from the temporary files of
+  unfinished saves and from `.lox-copies/vault.json`,
+  [merged](#merging-two-copies-of-vaultjson) like the copies of two devices. No
+  single one is taken: a temporary file left by an old save can hold a passphrase
+  or a key that has been replaced since, and the copy can lack what a save that
+  was cut short had just added. Where two of them cannot be merged, the newest
+  temporary file goes before an older one and the copy comes last. The copy only
+  counts when the folder holds `manifest.enc` or a document. Every write of
+  `vault.json`, and every unlock, removes the temporary files of it that are
+  older than the file.
+- **`vault.json` that is behind its copy.** The copy is written after the file, so
+  it only holds more than the file (a slot, a revocation, a later key) when the
+  file was put back to an earlier state: by a program that syncs the folder, from
+  a backup of the folder, or by hand. Unlocking merges the two, counting only
+  what the owner signed, and writes the result to both. For a later key the
+  credentials are tried against it first. When they do not open it, or when the
+  copy revokes the slot that just opened the vault, both files stay as they are
+  and the vault is open with what the file holds. The copy is never made equal to
+  a file that has less: after a re-key it can be the only wrapped copy of the key
+  that the documents written since are encrypted with. A passphrase that does not
+  open the file is tried against the merge of file and copy; if that opens, the
+  merge replaces the file, which is kept as a conflict copy.
+- **`manifest.enc`** that is missing or does not open is replaced by what its
+  copies that open say, merged like the versions of two devices (see
+  [The index of the LOX app](#the-index-of-the-lox-app)). All of them, not the newest: the
+  date in a copy's name is the clock's at the time, and one saved while the clock
+  ran ahead would hide every later one. Every document in `docs/` that the result
+  does not list, not even as deleted, gets an entry with a made-up name and an
+  `updatedAt` of 1970, so the real entry wins should it turn up.
+- **Documents that `manifest.enc` does not list.** The first time a session reads
+  a `manifest.enc` that opens, every `docs/<id>.enc` that decrypts as `<id>` and
+  that the index lists neither as there nor as deleted gets the same kind of
+  entry, and the index is saved with them. Such a document was written but the
+  save of the index that names it was cut short, or the index was replaced by one
+  that did not know it. A reader's device shows the entries and saves nothing. A
+  file that does not open gets no entry, stays where it is and is tried again at
+  the next unlock.
+- Only a file that is itself at fault is replaced: one that fails authentication
+  or does not hold what it should. When decrypting fails for another reason, such
+  as no memory for it, the file is left alone and the error is reported.
 - The damaged file is kept as `<name>.sync-conflict-<date>-<time>-LOX.<ext>` and
   merged back if it ever opens: it can also be another device's version whose key
   has not arrived yet.
@@ -583,9 +694,15 @@ slot from the passphrase, signed; `metaSig` over the descriptive fields; write
 ### Restoring from a backup
 
 The documents are copied first, then the indexes, and `vault.json` last. Until it is
-there the folder is not a vault, so a restore that was cut off is never opened as one. The
+there the folder is not a vault, so a restore that was cut off is never opened as one. A
+file that arrives with another size than the backup lists for it stops the restore. The
 next restore removes what it left, unless the folder holds `vault.json` or
 `.lox-copies/`.
+
+A restore never writes into a folder that already holds `vault.json`,
+`manifest.enc` or a document: it is refused before anything is copied. Into a
+folder that holds other files it copies, and when it fails there it removes only
+what it added.
 
 ### Deleting a vault
 
@@ -732,6 +849,80 @@ Header:
   entropy, so the phrase can be shown again from an unlocked vault.
 - The header is not authenticated. Altering it can make the vault fail to open,
   but cannot reveal or change the body undetected.
+- The DEK is the same for the life of the vault. Every write encrypts the whole
+  payload again under a new `dataIvB64`.
+
+### Files beside the vault
+
+The vault is one file. Saving it leaves others next to it, all written by the
+app's `VaultIO`; the names below are those of the tinyjs backend in
+`vault-shell`.
+
+| File | What it is |
+| --- | --- |
+| `<file>.bak` | The vault as it was before the last save, in the same format. It opens with the same passphrase or recovery phrase. |
+| `<file>.tmp-<ms>-<n>` | A save in progress. One left behind by a crash is incomplete and can be deleted. |
+| `<name>.damaged-<YYYYMMDD>-<HHMMSS>[-<n>].<ext>` | A vault file that did not open, kept as it was found. |
+| `<name>.conflict-<YYYYMMDD>-<HHMMSS>[-<n>].<ext>` | A version of the vault that something else wrote while it was open in the app. A whole vault of its own; it opens like any other. |
+
+`<name>.<ext>` is the vault's file name, so the last two keep its extension.
+The app never deletes or overwrites a `damaged` or `conflict` file.
+
+### Saving
+
+1. Before writing, read the vault file and compare its SHA-256 with that of the
+   bytes this session last read or wrote. If they differ, something else
+   changed the file: keep it as a `conflict` file first. Nothing is merged; the
+   file then holds this session's version and the user is told about the copy.
+   Without a way to keep the copy, the save fails instead of overwriting.
+2. Write the new bytes to a temporary file of a new name and flush it to disk
+   (`fsync`, where the runtime has it).
+3. Rename the current vault file to `<file>.bak`, replacing the previous backup.
+   This step is skipped when the current file is the damaged one, so it never
+   replaces a good backup.
+4. Rename the temporary file to the vault's name.
+
+A crash between steps 3 and 4 leaves no vault file, only the `.bak`, which then
+opens in its place.
+
+Locking saves what an earlier failed write left in memory, in a few attempts.
+If that fails too, the vault stays open and `logout()` rejects with
+`VaultSaveFailedError`; only `logout({ discardUnsaved: true })` locks without
+those changes.
+
+### Opening
+
+Header and body are taken from one read of the file. The secret (passphrase or
+recovery phrase) unwraps the DEK from the header, and the DEK must decrypt the
+body to JSON.
+
+When the file is missing, is not a vault, or its body does not decrypt, the
+`.bak` is tried with the same secret. Because the DEK never changes, a DEK
+from either header opens either body:
+
+- file header damaged, file body intact: the DEK comes from the `.bak`, the
+  payload from the file. Nothing is lost.
+- file body damaged or file missing: the payload comes from the `.bak`. What
+  the last save added is lost.
+
+In both cases the damaged file is kept as a `damaged` file before the next save
+replaces it, that save leaves the `.bak` alone, and the user is told
+(`LocalFileVault.fileNotice`).
+
+The outcomes are kept apart:
+
+- `IncorrectPassphraseError`: the secret unwraps the DEK of neither file. Also
+  when the file refuses the secret and only the `.bak` accepts it, unless both
+  headers wrap the DEK under the same secret (same `saltB64` or same wrapped
+  key). A passphrase replaced since the backup must not open it.
+- `VaultDamagedError`: the secret is right, and no body decrypts.
+- `VaultVersionError`: the file has a newer `v`. The backup is not tried.
+- A file that is there but cannot be read (an I/O error) is an error of its
+  own, never "damaged" and never "not found". `exists` answers "no" only when
+  the file system says the file is not there.
+
+Recovering with the mnemonic saves twice, so that the `.bak` is also wrapped
+under the new passphrase and the old one opens neither file.
 
 ## Export archive
 
@@ -830,6 +1021,74 @@ them. Only the items whose file is in `files` are included, matched by `id`;
 deleted items and collections (tombstones) are not. Folders follow the
 collection tree (`parentId`). The extra is `vault-metadata.csv`: one row per
 file, for spreadsheets. An import ignores it.
+
+## The index of the LOX app
+
+What follows is the LOX app's, not the library's: the library encrypts, merges
+and recovers `manifest.enc` without knowing most of it. It is here because a
+reader needs it to give the documents back their names and folders. Another app
+built on the library keeps what it likes in its index.
+
+`manifest.enc`, decrypted and decompressed, is one JSON object:
+
+```jsonc
+{
+  "version": 2,
+  "items": [
+    {
+      "id": "0b9c2f6e-6f0a-4c1e-9a53-6c1d2b7e8f90",   // the document is docs/<id>.enc
+      "fileName": "Notice.pdf",
+      "mime": "application/pdf",
+      "size": 48213,                                  // plaintext bytes
+      "sha256": "9f86d0…",                            // of the plaintext, lowercase hex
+      "createdAt": "2026-12-01T08:00:00.000Z",
+      "updatedAt": "2026-12-03T10:15:00.000Z",
+      "collectionId": "5d0e…",                        // the folder; absent: no folder
+      "tags": ["tax"],
+      "notes": "…",
+      "deletedAt": "2026-12-06T10:15:00.000Z"         // only on a deleted document
+    }
+  ],
+  "collections": [
+    { "id": "5d0e…", "name": "2025", "parentId": "77aa…", "notes": "…", "updatedAt": "…", "deletedAt": "…" }
+  ],
+  "docTypes": [ … ]
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `items[].id` | Random UUID, lowercase. Names the file `docs/<id>.enc` and is its identity in the AAD. Never used twice. |
+| `items[].fileName` | The name shown, with its extension. Not unique, and not made safe for a filesystem. |
+| `items[].sha256` | Optional: documents added by early builds have none until the app has read them once. |
+| `items[].collectionId` | The `id` of the folder the document is in. Absent, or an id no live folder has: the document is in no folder. |
+| `items[].deletedAt` | A tombstone: the document was deleted and its file removed. The entry stays, so that a merge does not bring the document back. A file that is still there was not removed yet. |
+| `items[].restoredAt` | Optional. Set by a sync when the user kept a document that another copy of the index marked as deleted. See the merge below. |
+| `items[].tags`, `notes` | What the user typed. Optional. |
+| `items[].custom`, `retentionYears`, `retentionFrom`, `recognized` | Optional. The app's own: a photo's capture date, how long to keep the document, and the kind of document and details the app read from it. |
+| `collections[]` | The folders. `parentId` is the `id` of the folder a folder is in; absent at the top. `deletedAt` marks a deleted folder like a deleted document. |
+| `docTypes[]` | Optional. The document types the user made or changed. |
+
+A document's path is the names of its folders from the top down, then its
+`fileName`. A reader has to expect a `parentId` chain that loops, two entries
+with one `id`, and names that are equal or no valid file name.
+
+The library reads three things in it. Its merge takes `items`, `collections` and
+`docTypes` as lists of records with an `id`, an `updatedAt` and an optional
+`deletedAt`, and keeps every other member as it is. Of two records with one `id`,
+the one with `deletedAt` wins, otherwise the one with the later `updatedAt`. One
+record wins over a deleted one: a record without `deletedAt` whose `restoredAt`
+is later than the other's `deletedAt`. A sync writes that when many documents are
+gone from the backup at once and the user chooses to keep them: each gets a
+`restoredAt` later than its `deletedAt`, loses `deletedAt`, and its file is put
+back, so the document returns on every device. A record that is deleted again
+after that keeps its `restoredAt`, and stays deleted: a live record wins only
+when its `restoredAt` is also later than the deleted one's, so that no clock
+running ahead can bring the record back. The later `restoredAt` of two records
+that are both live or both deleted is kept. The sync takes an item with
+`deletedAt` as the proof that `docs/<id>.enc` was deleted, not lost. And an entry
+it makes up for a document no index lists (see [Damaged files](#damaged-files))
+has `id`, `fileName`, `mime`, `size`, `createdAt`, `updatedAt` and `sha256`.
 
 ## Maintaining this document
 

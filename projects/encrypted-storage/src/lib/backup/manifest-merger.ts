@@ -37,6 +37,26 @@ function normalizeRecords(value: unknown): unknown {
   return value;
 }
 
+/** What a merge reads of a record in an index. Everything else in it is the app's. */
+interface MergedRecord {
+  id: string;
+  updatedAt?: string;
+  deletedAt?: string;
+  /** Set when a deleted record was brought back; see `ManifestMerger.mergeReviving`. */
+  restoredAt?: string;
+}
+
+/**
+ * Whether `live` was brought back after `deleted` was deleted. Not when
+ * `deleted` carries the same `restoredAt` or a later one: then the record was
+ * deleted after it came back, whatever the clocks of the two devices say.
+ */
+function restoredAfter(live: MergedRecord, deleted: MergedRecord): boolean {
+  if (!live.restoredAt || !deleted.deletedAt) return false;
+  if (deleted.restoredAt && deleted.restoredAt >= live.restoredAt) return false;
+  return live.restoredAt > deleted.deletedAt;
+}
+
 /**
  * Reconciles the vault's structured files when two devices changed the same one.
  *
@@ -116,6 +136,62 @@ export class ManifestMerger {
     const { items } = await this.#decryptJson('manifest.enc', manifestData);
     const deleted = (Array.isArray(items) ? items : []).filter((i) => i?.deletedAt);
     return new Set(deleted.map((i) => i.id));
+  }
+
+  /**
+   * Merges two copies of `manifest.enc` and brings back the documents
+   * `documentIds` names that either copy marks as deleted.
+   *
+   * For a mass deletion the user decided against: the files are back in the
+   * backup, and without this their entries would stay deleted on every device,
+   * since a deletion otherwise always wins. Each such entry loses `deletedAt`
+   * and gets a `restoredAt` later than every `deletedAt` and `restoredAt` either
+   * copy has for it. That is the one thing a merge lets win over a deletion (see
+   * `#pickNewer`), so the entry comes back on every device.
+   */
+  async mergeReviving(
+    path: string,
+    primaryData: ArrayBuffer,
+    backupData: ArrayBuffer,
+    documentIds: ReadonlySet<string>,
+  ): Promise<ArrayBuffer> {
+    if (path !== 'manifest.enc' || !this.cipher) {
+      throw new Error(`ManifestMerger cannot bring documents back in "${path}"`);
+    }
+    const primary = await this.#decryptJson(path, primaryData);
+    const backup = await this.#decryptJson(path, backupData);
+    const items = (index: any): any[] => (Array.isArray(index?.items) ? index.items : []);
+
+    const now = Date.now();
+    const mineById = new Map<string, any>(items(primary).map((item) => [item?.id, item]));
+    const theirsById = new Map<string, any>(items(backup).map((item) => [item?.id, item]));
+    const revived = new Map<string, any>();
+    for (const id of documentIds) {
+      const copies = [mineById.get(id), theirsById.get(id)].filter((entry) => !!entry);
+      if (!copies.some((entry) => !Number.isNaN(Date.parse(entry.deletedAt ?? '')))) continue;
+      // Later than the deletion, and than an earlier return, even when the clock
+      // that set it was ahead of this one.
+      const earlier = copies
+        .flatMap((entry) => [entry.deletedAt, entry.restoredAt])
+        .map((time) => Date.parse(time ?? ''))
+        .filter((time) => !Number.isNaN(time));
+      const restoredAt = new Date(Math.max(now, Math.max(...earlier) + 1)).toISOString();
+      // The copy that is not deleted has what the user last saw; else either.
+      const { deletedAt: _deletedAt, ...rest } = copies.find((entry) => !entry.deletedAt) ?? copies[0];
+      revived.set(id, { ...rest, restoredAt, updatedAt: restoredAt });
+    }
+    const mine = {
+      ...primary,
+      items: [
+        ...items(primary).map((item) => revived.get(item?.id) ?? item),
+        ...[...revived].filter(([id]) => !mineById.has(id)).map(([, item]) => item),
+      ],
+    };
+
+    const merged = this.#mergeIndex(mine, backup, MANIFEST_LISTS);
+    return this.#unchangedOr(merged, [primary, primaryData], [backup, backupData], () =>
+      this.#encryptJson(path, merged),
+    );
   }
 
   /**
@@ -276,11 +352,13 @@ export class ManifestMerger {
    * A record carrying `deletedAt` wins over one that doesn't, so deletions
    * propagate instead of being undone. Otherwise the later `updatedAt` wins;
    * records without one fall back to the primary's copy.
+   *
+   * One thing wins over a deletion: a record without `deletedAt` whose
+   * `restoredAt` is later than it. The user brought that record back on
+   * purpose (see `mergeReviving`), which an old copy that merely still lists
+   * it never claims.
    */
-  #mergeById<T extends { id: string; updatedAt?: string; deletedAt?: string }>(
-    primary: T[],
-    backup: T[],
-  ): T[] {
+  #mergeById<T extends MergedRecord>(primary: T[], backup: T[]): T[] {
     const map = new Map<string, T>();
     for (const item of [...primary, ...backup]) {
       const existing = map.get(item.id);
@@ -289,12 +367,18 @@ export class ManifestMerger {
     return [...map.values()];
   }
 
-  #pickNewer<T extends { updatedAt?: string; deletedAt?: string }>(a: T, b: T): T {
-    if (a.deletedAt && !b.deletedAt) return a;
-    if (b.deletedAt && !a.deletedAt) return b;
-    if (!a.updatedAt) return b.updatedAt ? b : a;
-    if (!b.updatedAt) return a;
-    return b.updatedAt > a.updatedAt ? b : a;
+  #pickNewer<T extends MergedRecord>(a: T, b: T): T {
+    if (a.deletedAt && !b.deletedAt) return restoredAfter(b, a) ? b : a;
+    if (b.deletedAt && !a.deletedAt) return restoredAfter(a, b) ? a : b;
+    const newer = !a.updatedAt ? (b.updatedAt ? b : a) : !b.updatedAt ? a : b.updatedAt > a.updatedAt ? b : a;
+    // An edit made on a device that never saw the record deleted must not drop
+    // `restoredAt`: without it, the next old copy would delete the record again.
+    // A deleted record keeps it too, as the sign that it was deleted after that.
+    const older = newer === a ? b : a;
+    if (older.restoredAt && !(newer.restoredAt && newer.restoredAt >= older.restoredAt)) {
+      return { ...newer, restoredAt: older.restoredAt };
+    }
+    return newer;
   }
 
   #parseJson(data: ArrayBuffer): any {

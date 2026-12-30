@@ -206,21 +206,85 @@ describe('BackupEngine when files are lost or damaged', () => {
       expect(result.damaged).toEqual(['docs/d1.enc']);
     });
 
-    it('stays when it may only be under a key this device does not have yet', async () => {
+    it('an index stays when it may only be under a key this device does not have yet', async () => {
       await synced(2);
       const newer = await VaultCipher.create(crypto.getRandomValues(new Uint8Array(32)), VAULT_ID);
-      const doc = new Uint8Array(await newer.seal('doc', 'd1', new Uint8Array(9)));
       const index = new Uint8Array(await newer.sealJson('manifest', 'manifest.enc', { version: 2, items: [] }));
-      (await docsOf(primary)).addFile('d1.enc', doc);
       primary.addFile('manifest.enc', index);
 
       const result = await sync();
 
-      expect(result.damaged.sort()).toEqual(['docs/d1.enc', 'manifest.enc']);
-      expect(new Uint8Array(await readBytes(await docsOf(primary), 'd1.enc'))).toEqual(doc);
+      expect(result.damaged).toEqual(['manifest.enc']);
       expect(new Uint8Array(await readBytes(primary, 'manifest.enc'))).toEqual(index);
-      expect(await opens(backup, 'd1')).toBe(true);
       expect(await idsIn(backup)).toEqual(['d0', 'd1']);
+    });
+
+    it('a document that still looks like one but does not open is replaced by the copy last synced', async () => {
+      await synced(2);
+      const good = new Uint8Array(await readBytes(await docsOf(primary), 'd1.enc'));
+      // A flipped bit in the middle: the header is whole, the content is not.
+      const rotten = good.slice();
+      rotten[rotten.length - 3] ^= 1;
+      (await docsOf(primary)).addFile('d1.enc', rotten);
+
+      const result = await sync();
+
+      expect(result.damaged).toEqual([]);
+      expect(result.pulled).toEqual(['docs/d1.enc']);
+      expect(new Uint8Array(await readBytes(await docsOf(primary), 'd1.enc'))).toEqual(good);
+      // What was there is kept, in case it was more than damage.
+      const trash = await primary.getDirectoryHandle(VAULT_TRASH_DIR);
+      for await (const [, run] of trash) {
+        const kept = await readBytes(await docsOf(run as InMemoryDirectoryHandle), 'd1.enc');
+        expect(new Uint8Array(kept)).toEqual(rotten);
+      }
+      expect((await sync()).pulled).toEqual([]);
+    });
+
+    it('a document that does not open stays when the backup copy is not the one last synced', async () => {
+      await synced(2);
+      const newer = await VaultCipher.create(crypto.getRandomValues(new Uint8Array(32)), VAULT_ID);
+      const doc = new Uint8Array(await newer.seal('doc', 'd1', new Uint8Array(9)));
+      (await docsOf(primary)).addFile('d1.enc', doc);
+      // The backup's copy changed as well, and opens: nothing says it is the same document.
+      (await docsOf(backup)).addFile('d1.enc', new Uint8Array(await cipher.seal('doc', 'd1', new Uint8Array(5))));
+
+      const result = await sync();
+
+      expect(result.damaged).toEqual(['docs/d1.enc']);
+      expect(new Uint8Array(await readBytes(await docsOf(primary), 'd1.enc'))).toEqual(doc);
+    });
+
+    it('an index the app saved again in the meantime is merged with, not replaced', async () => {
+      await synced(2);
+      const handle = await primary.getFileHandle('manifest.enc');
+      const save = async (data: Uint8Array) => {
+        const writable = await handle.createWritable();
+        await writable.write(data);
+        await writable.close();
+      };
+      // Not a vault file any more: the run sets out to replace it with the backup's.
+      await save(new Uint8Array(64));
+      const fresh = [...items, { id: 'fresh', updatedAt: '2026-03-01T00:00:00.000Z' }];
+      let turns = 0;
+      const result = await new BackupEngine(
+        asHandle(primary),
+        asHandle(backup),
+        manifest,
+        false,
+        false,
+        new ManifestMerger(cipher, ownerKey),
+        new VaultFileVerifier(cipher, ownerKey),
+        async (task) => {
+          // The app's save came first.
+          if (!turns++) await save(await sealManifest(fresh));
+          return task();
+        },
+      ).sync();
+
+      expect(result.errors).toEqual([]);
+      expect(await idsIn(primary)).toEqual(['d0', 'd1', 'fresh']);
+      expect(await idsIn(backup)).toEqual(['d0', 'd1', 'fresh']);
     });
 
     it('a vault.json from a newer LOX is not taken for a damaged one', async () => {

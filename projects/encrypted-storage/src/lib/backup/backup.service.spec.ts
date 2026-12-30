@@ -15,6 +15,7 @@ import { StorageService } from '../storage/storage.service';
 import { StorageProvider, ProviderConfig } from '../storage/storage-provider';
 import { DriveAccessRevokedError } from '../storage/providers/google/gdrive-api.service';
 import { VaultBackup } from '../vault.types';
+import { VaultWriteLock } from '../vault-write-lock';
 import { InMemoryDirectoryHandle } from './__test__/in-memory-fs';
 
 /**
@@ -916,7 +917,13 @@ describe('BackupService', () => {
 
       await service.runBackup();
 
-      expect(service.syncReports()['fake']).toEqual({ trashed: 0, rejected: [], damaged: [], held: 12 });
+      expect(service.syncReports()['fake']).toEqual({
+        trashed: 0,
+        rejected: [],
+        damaged: [],
+        held: 12,
+        conflicts: [],
+      });
       expect(service.needsAttention()).toBe(true);
       expect(service.providerStates()[0]).toMatchObject({ status: 'idle', lastSynced });
       expect((await primary.getDirectoryHandle('docs')).hasFile('d0.enc')).toBe(true);
@@ -940,7 +947,13 @@ describe('BackupService', () => {
       const changed = await service.resolveHeldDeletions('fake', 'apply');
 
       expect(changed).toBe(true);
-      expect(service.syncReports()['fake']).toEqual({ trashed: 12, rejected: [], damaged: [], held: 0 });
+      expect(service.syncReports()['fake']).toEqual({
+        trashed: 12,
+        rejected: [],
+        damaged: [],
+        held: 0,
+        conflicts: [],
+      });
       expect(service.needsAttention()).toBe(false);
       expect((await primary.getDirectoryHandle('docs')).hasFile('d0.enc')).toBe(false);
     });
@@ -957,6 +970,43 @@ describe('BackupService', () => {
       expect(service.syncReports()['fake']?.rejected).toEqual(['planted.enc']);
       expect(service.needsAttention()).toBe(true);
       expect(primary.hasFile('planted.enc')).toBe(false);
+    });
+
+    it('reports a file that differed on both sides, without marking the backup fresh', async () => {
+      primary.addFile('vault.json', '{}');
+      primary.addFile('notes.enc', 'first');
+      await service.initialize(asHandle(primary), VAULT_ID, [backup()], { verifier: allow });
+      await service.runBackup();
+      const lastSynced = service.providerStates()[0].lastSynced;
+      primary.addFile('notes.enc', 'mine');
+      backupDir.addFile('notes.enc', 'theirs');
+
+      await service.runBackup();
+
+      expect(service.syncReports()['fake']?.conflicts).toEqual(['notes.enc']);
+      expect(service.providerStates()[0]).toMatchObject({ status: 'idle', lastSynced });
+      // The next run has nothing left to report.
+      await service.runBackup();
+      expect(service.syncReports()['fake']).toBeUndefined();
+    });
+
+    it('merges an index under the lock that the saves of the app take', async () => {
+      const run = vi.spyOn(TestBed.inject(VaultWriteLock), 'run');
+      const merger = {
+        canMerge: (path: string) => path === 'manifest.enc',
+        merge: async (_path: string, mine: ArrayBuffer) => mine,
+      };
+      primary.addFile('vault.json', '{}');
+      primary.addFile('manifest.enc', 'first');
+      await service.initialize(asHandle(primary), VAULT_ID, [backup()], { verifier: allow, merger });
+      await service.runBackup();
+      expect(run).not.toHaveBeenCalled();
+      primary.addFile('manifest.enc', 'mine');
+      backupDir.addFile('manifest.enc', 'theirs');
+
+      await service.runBackup();
+
+      expect(run).toHaveBeenCalledTimes(1);
     });
   });
 });

@@ -1,5 +1,6 @@
-import { VaultCipher } from '../crypto/vault-cipher';
+import { VaultCipher, VaultCipherError } from '../crypto/vault-cipher';
 import { sha256Hex } from '../backup/hash';
+import { ManifestMerger } from '../backup/manifest-merger';
 import { isExternalSyncArtifact } from '../sync/external-sync';
 import { assertSupportedVaultFormat, type VaultInfo } from '../vault.types';
 
@@ -130,7 +131,11 @@ export async function saveIndexCopy(
   const today = `${file}.${new Date().toISOString().slice(0, 10)}`;
   const isFirstToday = !(await indexCopies(copies, file)).includes(today);
   await writeBytes(copies, today, data);
-  for (const old of (await indexCopies(copies, file)).slice(INDEX_COPIES_KEPT)) {
+  // The copy just written always stays. Its name comes from this device's
+  // clock, so copies saved while a clock ran ahead sort after it, and seven of
+  // those would have it removed again right away, every day.
+  const earlier = (await indexCopies(copies, file)).filter((n) => n !== today);
+  for (const old of earlier.slice(INDEX_COPIES_KEPT - 1)) {
     await copies.removeEntry(old);
   }
   if (isFirstToday) await removeLeftovers(copies, file);
@@ -188,22 +193,42 @@ export interface RecoveredManifest {
 }
 
 /**
- * Puts a lost `manifest.enc` together again: the newest copy that opens, plus an
- * entry for every document in `docs/` it does not list. Those keep everything
- * but their name, folder and tags. Null when there is neither a copy nor a
- * document that opens, so there is nothing to put in its place.
+ * Puts a lost `manifest.enc` together again: what the copies that open say,
+ * merged, plus an entry for every document in `docs/` they do not list. Those
+ * keep everything but their name, folder and tags. Null when there is neither a
+ * copy nor a document that opens, so there is nothing to put in its place.
  */
 export async function recoverManifest(
   dir: FileSystemDirectoryHandle,
   cipher: VaultCipher,
 ): Promise<RecoveredManifest | null> {
-  const base = await newestManifestCopy(dir, cipher);
+  const base = await mergedManifestCopies(dir, cipher);
   const manifest = base ?? { version: 2, items: [], collections: [] };
-  const listed = new Set(manifest.items.map((i) => i.id));
+  const added = await unlistedDocuments(dir, cipher, new Set(manifest.items.map((i) => i.id)));
+  if (!base && !added.length) return null;
+  return {
+    manifest: { ...manifest, items: [...manifest.items, ...added] },
+    fromCopy: !!base,
+    addedDocuments: added.length,
+  };
+}
 
+/**
+ * An entry for every document in `docs/` that opens and whose id is not in
+ * `listed`, which holds the ids the index has, deleted ones included. The
+ * entry has a made-up name and an `updatedAt` any real entry wins against, so
+ * the real one replaces it wherever it turns up later.
+ *
+ * A document that cannot be read or does not open gets no entry, and is tried
+ * again the next time this runs. Its file is left as it is.
+ */
+export async function unlistedDocuments(
+  dir: FileSystemDirectoryHandle,
+  cipher: VaultCipher,
+  listed: ReadonlySet<string>,
+): Promise<{ id: string }[]> {
   const added: { id: string }[] = [];
-  for (const [id, handle] of await documentsIn(dir)) {
-    if (listed.has(id)) continue;
+  for (const [id, handle] of await documentsIn(dir, listed)) {
     try {
       const file = await handle.getFile();
       const plain = new Uint8Array(await cipher.open('doc', id, await file.arrayBuffer()));
@@ -220,37 +245,56 @@ export async function recoverManifest(
         sha256: await sha256Hex(plain.buffer),
       } as { id: string });
     } catch (e) {
-      console.warn(`[VaultService] "docs/${id}.enc" does not open and was not listed:`, e);
+      // Two different things, and only the first is about the file: it is not
+      // this vault's, or is still being written by a sync client. The second
+      // is the device failing to read it, and says nothing about the file.
+      const why =
+        e instanceof VaultCipherError ? 'does not open with the vault key' : 'could not be read';
+      console.warn(`[VaultService] "docs/${id}.enc" ${why} and was not listed:`, e);
     }
   }
-  if (!base && !added.length) return null;
-  return {
-    manifest: { ...manifest, items: [...manifest.items, ...added] },
-    fromCopy: !!base,
-    addedDocuments: added.length,
-  };
+  return added;
 }
 
-async function newestManifestCopy(
+/**
+ * What the copies of `manifest.enc` that open say, merged, or null when none
+ * opens.
+ *
+ * All of them and not the newest: a copy's date is the clock's at the time, so
+ * one saved while the clock ran ahead looks newest for as long as it is kept
+ * and would hide every later one. Merged, the order does not matter: an entry
+ * is in when any copy has it, with its latest change, and a deletion stays
+ * (see `ManifestMerger`).
+ */
+async function mergedManifestCopies(
   dir: FileSystemDirectoryHandle,
   cipher: VaultCipher,
 ): Promise<RecoveredManifest['manifest'] | null> {
   const copies = await copiesDir(dir);
   if (!copies) return null;
+  const merger = new ManifestMerger(cipher);
+  let merged: ArrayBuffer | null = null;
   for (const name of await indexCopies(copies, 'manifest.enc')) {
     try {
       const data = await readBytes(copies, name);
       const manifest = await cipher.openJson('manifest', 'manifest.enc', data);
-      if (Array.isArray(manifest?.items)) return manifest;
-    } catch {
-      // An older one may still open.
+      if (!Array.isArray(manifest?.items)) continue;
+      merged = merged ? await merger.merge('manifest.enc', merged, data.buffer) : data.buffer;
+    } catch (e) {
+      // The others may still open, and what is merged so far stays.
+      console.warn(`[VaultService] The copy "${VAULT_COPIES_DIR}/${name}" was not used:`, e);
     }
   }
-  return null;
+  return merged ? cipher.openJson('manifest', 'manifest.enc', merged) : null;
 }
 
+/**
+ * The documents in `docs/` whose id is not in `listed`. Only those are looked
+ * at: this runs at every unlock, and a vault can hold many thousands.
+ */
 async function documentsIn(
   dir: FileSystemDirectoryHandle,
+  listed: ReadonlySet<string>,
 ): Promise<[id: string, handle: FileSystemFileHandle][]> {
   let docs: FileSystemDirectoryHandle;
   try {
@@ -259,7 +303,12 @@ async function documentsIn(
     if (isNotFound(e)) return [];
     throw e;
   }
-  const names = (await namesIn(docs)).filter((n) => n.endsWith('.enc') && !isExternalSyncArtifact(n));
+  const names = (await namesIn(docs)).filter(
+    (n) =>
+      n.endsWith('.enc') &&
+      !isExternalSyncArtifact(n) &&
+      !listed.has(n.slice(0, -'.enc'.length)),
+  );
   return Promise.all(
     names.map(
       async (n): Promise<[string, FileSystemFileHandle]> => [
@@ -282,8 +331,14 @@ export function sniffType(bytes: Uint8Array): { mime: string; ext: string } {
     return { mime: 'image/heic', ext: 'heic' };
   }
   if (ascii(0, 2) === 'PK') {
-    // Office files are ZIPs; the names of their parts are not compressed.
-    const text = new TextDecoder('latin1').decode(bytes);
+    // Office files are ZIPs; the names of their parts are not compressed. They
+    // stand at the start and in the directory at the end, so only those are
+    // looked at: a ZIP can be larger than a string may be.
+    const MiB = 1024 * 1024;
+    const latin1 = new TextDecoder('latin1');
+    const text =
+      latin1.decode(bytes.subarray(0, MiB)) +
+      latin1.decode(bytes.subarray(Math.max(MiB, bytes.length - MiB)));
     const office = 'application/vnd.openxmlformats-officedocument.';
     if (text.includes('word/document')) {
       return { mime: `${office}wordprocessingml.document`, ext: 'docx' };

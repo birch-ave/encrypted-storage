@@ -15,8 +15,9 @@ import { InMemoryDirectoryHandle } from './backup/__test__/in-memory-fs';
 import { StorageService } from './storage/storage.service';
 import { StoredTokenUnusableError } from './storage/storage-provider';
 import { NoRecipientSlotError, VaultService } from './vault.service';
+import { VaultWriteLock } from './vault-write-lock';
 import { generateOwnerKey, importSigner, publicOf } from './crypto/owner-signature';
-import { deriveArgon2Kek, VAULT_KDF_PARAMS } from './crypto/passphrase-kdf';
+import { argon2, deriveArgon2Kek, KeyDerivationError, VAULT_KDF_PARAMS } from './crypto/passphrase-kdf';
 import { VaultCipherError } from './crypto/vault-cipher';
 import { allRecipientSlots, signSlot } from './sharing/key-slots';
 import { sameRecipientKey, type RecipientPublicKey } from './sharing/recipient-key';
@@ -1613,7 +1614,9 @@ describe('VaultService', () => {
         const fresh = await service.encryptBinary(text('new'), 'doc', 'd-new');
 
         // This device unlocks the old generation, then a sync brings the new.
+        // It never had the new one, so its copy of vault.json is the old one too.
         dir.addFile('vault.json', JSON.stringify(before));
+        await dir.removeEntry('.lox-copies');
         await relock();
         await service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE });
         await expect(read(fresh, 'd-new')).rejects.toBeInstanceOf(VaultCipherError);
@@ -1677,6 +1680,8 @@ describe('VaultService', () => {
 
       const revokeOn = async (name: 'a' | 'b', slotId: string): Promise<Side> => {
         dir.addFile('vault.json', before);
+        // Each device has its own copy of vault.json, which knows nothing of the other's change.
+        await dir.removeEntry('.lox-copies');
         await dir.removeEntry('manifest.enc').catch(() => undefined);
         await relock();
         await unlock();
@@ -1895,6 +1900,8 @@ describe('VaultService', () => {
         await service.revokeInvite(slotId);
         const after = JSON.stringify(await vaultJson(dir));
         dir.addFile('vault.json', before);
+        // The change was made on another device: this one's copy has not seen it.
+        await dir.removeEntry('.lox-copies');
         await relock();
         await unlock();
         dir.addFile('vault.json', after);
@@ -1915,6 +1922,456 @@ describe('VaultService', () => {
         await relock();
         await unlock();
         expect(service.isReady()).toBe(true);
+      });
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Whoever knows the passphrase gets to the data
+  // ---------------------------------------------------------------------------
+
+  describe('data that stays reachable', () => {
+    const COPIES = '.lox-copies';
+    const text = (s: string) => new TextEncoder().encode(s);
+    const open = (passphrase = PASSPHRASE) => service.initializeVault({ type: 'passphrase', passphrase });
+    const relock = async () => {
+      service.logout();
+      await select();
+    };
+    type Index = { items: any[]; collections: any[] };
+    const ids = (m: { items: { id: string }[] }) => m.items.map((i) => i.id).sort();
+    const read = () => service.readEncrypted<Index>('manifest.enc');
+    const write = (...list: object[]) =>
+      service.writeEncrypted('manifest.enc', { version: 2, items: list, collections: [] });
+    const item = (id: string, more: object = {}) => ({
+      id,
+      fileName: `${id}.pdf`,
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      ...more,
+    });
+    const bytesOf = async (from: InMemoryDirectoryHandle, name: string) =>
+      new Uint8Array((await (await (await from.getFileHandle(name)).getFile()).arrayBuffer()) as ArrayBuffer);
+    const copyOfVaultJson = async () =>
+      JSON.parse(await fileText(await dir.getDirectoryHandle(COPIES), 'vault.json')) as VaultInfo;
+    const today = () => `manifest.enc.${new Date().toISOString().slice(0, 10)}`;
+
+    async function addDoc(id: string, content: string): Promise<void> {
+      const docs = await dir.getDirectoryHandle('docs', { create: true });
+      docs.addFile(`${id}.enc`, new Uint8Array(await service.encryptBinary(text(content), 'doc', id)));
+    }
+
+    /** An open vault with the document `a`, listed. */
+    async function vaultWithDocument(): Promise<void> {
+      await select();
+      await open();
+      await addDoc('a', '%PDF-1.7 a');
+      await write(item('a'));
+    }
+
+    describe('documents the index does not list', () => {
+      it('get an entry at the first read of a session, and the index is saved with it', async () => {
+        await vaultWithDocument();
+        // The file is complete; the save of the index that names it never happened.
+        await addDoc('lost', '%PDF-1.7 lost');
+        await relock();
+        await open();
+
+        const index = await read();
+        expect(ids(index)).toEqual(['a', 'lost']);
+        expect(index.items.find((i) => i.id === 'lost')).toMatchObject({
+          fileName: expect.stringMatching(/^recovered-\d{4}-\d\d-\d\d-lost\.pdf$/),
+          mime: 'application/pdf',
+          updatedAt: new Date(0).toISOString(),
+        });
+        expect(service.recoveredIndex()).toEqual({ fromCopy: true, addedDocuments: 1, indexIntact: true });
+
+        await relock();
+        await open();
+        expect(ids(await read())).toEqual(['a', 'lost']);
+        expect(service.recoveredIndex()).toBeNull();
+      });
+
+      it('leave a document alone that the index lists as deleted', async () => {
+        await vaultWithDocument();
+        await addDoc('gone', '%PDF-1.7 gone');
+        await write(item('a'), item('gone', { deletedAt: '2026-02-01T00:00:00.000Z' }));
+        await relock();
+        await open();
+
+        const index = await read();
+        expect(index.items.find((i) => i.id === 'gone')?.fileName).toBe('gone.pdf');
+        expect(service.recoveredIndex()).toBeNull();
+      });
+
+      it('skip a file that does not open, keep it, and list it once it does', async () => {
+        await vaultWithDocument();
+        const whole = new Uint8Array(await service.encryptBinary(text('%PDF-1.7 late'), 'doc', 'late'));
+        const docs = await dir.getDirectoryHandle('docs');
+        // A sync client is still writing it.
+        docs.addFile('late.enc', whole.slice(0, 20));
+        await relock();
+        await open();
+        expect(ids(await read())).toEqual(['a']);
+        expect(await names(docs)).toContain('late.enc');
+
+        docs.addFile('late.enc', whole);
+        await relock();
+        await open();
+        expect(ids(await read())).toEqual(['a', 'late']);
+      });
+
+      it('are only looked for once: later in the session a new file is one being added', async () => {
+        await vaultWithDocument();
+        await relock();
+        await open();
+        await read();
+        await addDoc('adding', '%PDF-1.7 adding');
+        expect(ids(await read())).toEqual(['a']);
+      });
+
+      it('are shown to a reader, whose device saves nothing', async () => {
+        await select();
+        await open();
+        service.logout();
+        await select();
+        const join = await service.createJoinKey(RECIPIENT_PASSPHRASE);
+        await open();
+        await service.createInvite({ key: join.publicKey }, { role: 'reader' });
+        await addDoc('a', '%PDF-1.7 a');
+        await write(item('a'));
+        await addDoc('lost', '%PDF-1.7 lost');
+        const saved = await bytesOf(dir, 'manifest.enc');
+        await relock();
+        await service.initializeVault({ type: 'recipient', passphrase: RECIPIENT_PASSPHRASE });
+
+        expect(ids(await read())).toEqual(['a', 'lost']);
+        expect(await bytesOf(dir, 'manifest.enc')).toEqual(saved);
+      });
+    });
+
+    describe('one writer at a time', () => {
+      /** Takes the lock, as a sync does while it merges. `release` lets go of it. */
+      async function holdWriteLock(): Promise<{ release: () => void; held: Promise<void> }> {
+        let release!: () => void;
+        let taken!: () => void;
+        const started = new Promise<void>((r) => (taken = r));
+        const held = TestBed.inject(VaultWriteLock).run(() => {
+          taken();
+          return new Promise<void>((r) => (release = r));
+        });
+        await started;
+        return { release, held };
+      }
+      const soon = () => new Promise((r) => setTimeout(r, 20));
+
+      it('a save of the index waits, and then merges what was written meanwhile', async () => {
+        await select();
+        await open();
+        await write(item('c'));
+        const fromSync = await bytesOf(dir, 'manifest.enc');
+        await write(item('a'));
+
+        const { release, held } = await holdWriteLock();
+        let saved = false;
+        const save = write(item('a'), item('b')).then(() => (saved = true));
+        await soon();
+        expect(saved).toBe(false);
+        // What the sync merged while it had the lock.
+        dir.addFile('manifest.enc', fromSync);
+        release();
+        await held;
+        await save;
+
+        expect(ids(await read())).toEqual(['a', 'b', 'c']);
+      });
+
+      it('a change of vault.json waits as well', async () => {
+        await select();
+        await open();
+        const { release, held } = await holdWriteLock();
+        const renamed = service.renameVault('Other');
+        await soon();
+        expect((await vaultJson(dir)).name).not.toBe('Other');
+        release();
+        await held;
+        await renamed;
+        expect((await vaultJson(dir)).name).toBe('Other');
+      });
+    });
+
+    describe('vault.json and what is left of earlier writes', () => {
+      it('a write removes the temporaries of earlier ones', async () => {
+        await select();
+        await open();
+        dir.addFile('vault.json.tmp-1-1', await fileText(dir, 'vault.json'));
+        await service.renameVault('Renamed');
+        expect(await names(dir)).not.toContain('vault.json.tmp-1-1');
+      });
+
+      it('unlocking removes them too', async () => {
+        await createLockedVault();
+        dir.addFile('vault.json.tmp-1-1', await fileText(dir, 'vault.json'));
+        await dir.touchFile('vault.json');
+        await open();
+        expect(await names(dir)).not.toContain('vault.json.tmp-1-1');
+      });
+
+      it('a temporary from before a passphrase change does not bring the old passphrase back', async () => {
+        await vaultWithDocument();
+        const old = await fileText(dir, 'vault.json');
+        await service.changePassphrase(PASSPHRASE, 'a new passphrase');
+        await relock();
+        // Left by a write that was cut short before the change, and never removed.
+        dir.addFile('vault.json.tmp-1-1', old);
+        await dir.removeEntry('vault.json');
+
+        await expect(open()).rejects.toThrow(/wrong passphrase/i);
+        await open('a new passphrase');
+        expect(service.isReady()).toBe(true);
+        expect(ids(await read())).toEqual(['a']);
+      });
+
+      it('a missing vault.json gets an invite back that only a temporary still has', async () => {
+        await vaultWithDocument();
+        const before = await fileText(dir, 'vault.json');
+        const recipient = await newTestRecipient();
+        const { slotId } = await service.createInvite({ key: recipient.publicKey }, { role: 'reader' });
+        const invited = await fileText(dir, 'vault.json');
+        await relock();
+        dir.addFile('vault.json.tmp-1-1', invited);
+        (await dir.getDirectoryHandle(COPIES)).addFile('vault.json', before);
+        await dir.removeEntry('vault.json');
+
+        await open();
+        expect((await vaultJson(dir)).keys.map((s) => s.id)).toContain(slotId);
+      });
+    });
+
+    describe('a vault.json that was put back to an earlier state', () => {
+      /** The owner's vault with one recipient; the owner has it open. */
+      async function shared(): Promise<string> {
+        await createLockedVault();
+        const join = await service.createJoinKey(RECIPIENT_PASSPHRASE);
+        await open();
+        return (await service.createInvite({ key: join.publicKey }, { role: 'writer' })).slotId;
+      }
+
+      it('takes the later key from the copy, so what was written since still opens', async () => {
+        const slotId = await shared();
+        const before = await fileText(dir, 'vault.json');
+        await service.revokeInvite(slotId);
+        const rekeyed = await vaultJson(dir);
+        const since = await service.encryptBinary(text('written since'), 'doc', 'd1');
+
+        // A sync client, or a restored backup of the folder.
+        dir.addFile('vault.json', before);
+        await relock();
+        await open();
+
+        expect(new TextDecoder().decode(await service.decryptBinary(since, 'doc', 'd1'))).toBe('written since');
+        expect((await vaultJson(dir)).keyId).toBe(rekeyed.keyId);
+        expect((await copyOfVaultJson()).keyId).toBe(rekeyed.keyId);
+      });
+
+      it('keeps the copy with the later key when the credentials do not open it', async () => {
+        const slotId = await shared();
+        const before = await fileText(dir, 'vault.json');
+        await service.revokeInvite(slotId);
+        const rekeyed = await vaultJson(dir);
+
+        dir.addFile('vault.json', before);
+        await relock();
+        await service.initializeVault({ type: 'recipient', passphrase: RECIPIENT_PASSPHRASE });
+
+        expect(service.isReady()).toBe(true);
+        expect((await copyOfVaultJson()).keyId).toBe(rekeyed.keyId);
+        expect(await fileText(dir, 'vault.json')).toBe(before);
+      });
+
+      it('takes an invite from the copy that the file no longer has', async () => {
+        const slotId = await shared();
+        const before = JSON.parse(await fileText(dir, 'vault.json')) as VaultInfo;
+        dir.addFile(
+          'vault.json',
+          JSON.stringify({ ...before, keys: before.keys.filter((s) => s.id !== slotId) }),
+        );
+        await relock();
+        await open();
+
+        expect((await vaultJson(dir)).keys.map((s) => s.id)).toContain(slotId);
+        expect(service.invites().map((s) => s.id)).toContain(slotId);
+      });
+
+      it('opens with either passphrase after a change was undone on disk, and loses neither', async () => {
+        await select();
+        await open();
+        const old = await fileText(dir, 'vault.json');
+        await service.changePassphrase(PASSPHRASE, 'a new passphrase');
+        dir.addFile('vault.json', old);
+        await relock();
+
+        // The file is right about the old passphrase: it opens what is there.
+        await open();
+        expect(service.isReady()).toBe(true);
+        await service.renameVault('Renamed with the old passphrase');
+        await relock();
+
+        // The new one is only in the copy, which that session must not have replaced.
+        await open('a new passphrase');
+        expect(service.isReady()).toBe(true);
+        expect((await vaultJson(dir)).name).toBe('Renamed with the old passphrase');
+      });
+
+      it('takes nothing from a copy the owner did not sign', async () => {
+        await createLockedVault();
+        const info = await vaultJson(dir);
+        const forged = { ...info, keys: [...info.keys, { ...info.keys[0], id: 'forged' }] };
+        (await dir.getDirectoryHandle(COPIES)).addFile('vault.json', JSON.stringify(forged));
+        await open();
+        expect((await vaultJson(dir)).keys.map((s) => s.id)).toEqual(info.keys.map((s) => s.id));
+        expect((await copyOfVaultJson()).keys.map((s) => s.id)).toEqual(info.keys.map((s) => s.id));
+      });
+    });
+
+    describe('when the app’s own storage fails', () => {
+      const failing = () => {
+        const kv = TestBed.inject(PersistenceService);
+        vi.spyOn(kv, 'get').mockRejectedValue(new Error('InvalidStateError'));
+        vi.spyOn(kv, 'set').mockRejectedValue(new Error('QuotaExceededError'));
+      };
+
+      it('the vault still opens with its passphrase', async () => {
+        await vaultWithDocument();
+        await relock();
+        failing();
+        await open();
+        expect(service.isReady()).toBe(true);
+        expect(ids(await read())).toEqual(['a']);
+      });
+
+      it('a recipient still opens the vault, with the owner key from the folder', async () => {
+        await createLockedVault();
+        const join = await service.createJoinKey(RECIPIENT_PASSPHRASE);
+        await open();
+        await service.createInvite({ key: join.publicKey }, { role: 'reader' });
+        await relock();
+        await service.initializeVault({ type: 'recipient', passphrase: RECIPIENT_PASSPHRASE });
+        await relock();
+        failing();
+
+        await service.initializeVault({ type: 'recipient', passphrase: RECIPIENT_PASSPHRASE });
+        expect(service.role()).toBe('reader');
+      });
+
+      it('a join request is not made over a list of keys that could not be read', async () => {
+        const first = await service.createJoinKey('one');
+        const kv = TestBed.inject(PersistenceService);
+        const get = vi.spyOn(kv, 'get').mockRejectedValueOnce(new Error('unreadable'));
+        await expect(service.createJoinKey('two')).rejects.toThrow('unreadable');
+        get.mockRestore();
+        expect((await service.joinKeys()).map((k) => k.checkCode)).toEqual([first.checkCode]);
+      });
+
+      it('changing the passphrase succeeds when the PIN cannot be removed', async () => {
+        await select();
+        await open();
+        quickUnlock.disablePin.mockRejectedValue(new Error('keystore unavailable'));
+        try {
+          await service.changePassphrase(PASSPHRASE, 'a new passphrase');
+        } finally {
+          quickUnlock.disablePin.mockImplementation(async () => {});
+        }
+        await relock();
+        await open('a new passphrase');
+        expect(service.isReady()).toBe(true);
+      });
+    });
+
+    describe('a key that could not be derived', () => {
+      const noMemory = () => vi.spyOn(argon2, 'hash').mockRejectedValue(new RangeError('WebAssembly: out of memory'));
+
+      it('is not reported as a wrong passphrase', async () => {
+        await createLockedVault();
+        const failed = noMemory();
+        const attempt = await open().catch((e) => e);
+        expect(attempt).toBeInstanceOf(KeyDerivationError);
+        expect(String(attempt.message)).not.toMatch(/wrong passphrase/i);
+        expect(service.isReady()).toBe(false);
+
+        failed.mockRestore();
+        await open();
+        expect(service.isReady()).toBe(true);
+      });
+
+      it('is not reported as an invite for another device either', async () => {
+        await createLockedVault();
+        await service.createJoinKey(RECIPIENT_PASSPHRASE);
+        TestBed.inject(PersistenceService).del(`owner-key:${(await vaultJson(dir)).id}`);
+        noMemory();
+        await expect(service.initializeVault({ type: 'secret', secret: PASSPHRASE })).rejects.toBeInstanceOf(
+          KeyDerivationError,
+        );
+      });
+    });
+
+    describe('a file that could not be decrypted for another reason than the file', () => {
+      it('stays where it is, and is read the next time', async () => {
+        await vaultWithDocument();
+        await relock();
+        await open();
+        // Once: were the index taken for damaged, putting it together again would work.
+        const decrypt = vi
+          .spyOn(crypto.subtle, 'decrypt')
+          .mockRejectedValueOnce(new RangeError('Array buffer allocation failed'));
+        await expect(read()).rejects.toBeInstanceOf(RangeError);
+        decrypt.mockRestore();
+
+        expect((await names(dir)).filter((n) => n.includes('sync-conflict'))).toEqual([]);
+        expect(service.recoveredIndex()).toBeNull();
+        expect(ids(await read())).toEqual(['a']);
+      });
+    });
+
+    describe('a damaged vault.json', () => {
+      it('opens from the copy when the wrapped signing key no longer opens', async () => {
+        await createLockedVault();
+        const info = JSON.parse(await fileText(dir, 'vault.json'));
+        const good = info.keys[0].wrappedSigningKey.data;
+        info.keys[0].wrappedSigningKey.data = (good[0] === 'A' ? 'B' : 'A') + good.slice(1);
+        dir.addFile('vault.json', JSON.stringify(info));
+
+        await open();
+        expect(service.isReady()).toBe(true);
+        expect(JSON.parse(await fileText(dir, 'vault.json')).keys[0].wrappedSigningKey.data).toBe(good);
+      });
+    });
+
+    describe('copies of the index', () => {
+      it('one dated ahead by a wrong clock does not hide what later ones have', async () => {
+        await select();
+        await open();
+        await addDoc('a', '%PDF-1.7 a');
+        await write(item('a'));
+        const copies = await dir.getDirectoryHandle(COPIES);
+        copies.addFile('manifest.enc.2099-01-01', await bytesOf(copies, today()));
+        await write(item('a'), item('b'));
+        await relock();
+        dir.addFile('manifest.enc', new Uint8Array(300));
+
+        await open();
+        expect(ids(await read())).toEqual(['a', 'b']);
+      });
+
+      it('the one just written stays, however many are dated after it', async () => {
+        await select();
+        await open();
+        const copies = await dir.getDirectoryHandle(COPIES, { create: true });
+        for (let day = 1; day <= 7; day++) copies.addFile(`manifest.enc.2099-01-0${day}`, 'x');
+        await write(item('a'));
+
+        const kept = (await names(copies)).filter((n) => n.startsWith('manifest.enc.'));
+        expect(kept).toContain(today());
+        expect(kept).toHaveLength(7);
       });
     });
   });

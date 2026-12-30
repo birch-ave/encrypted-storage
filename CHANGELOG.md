@@ -2,6 +2,111 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
+## Unreleased
+
+Folder vault:
+
+- Documents whose index entry was lost are listed again at the next unlock, under a
+  made-up name. Before, they stayed in `docs/` unseen: after a save that was cut short
+  between the document and the index, or an index that another save replaced.
+  `VaultService.recoveredIndex` reports this with `indexIntact: true`.
+- A `vault.json` put back to an earlier state no longer costs the later key or
+  passphrase: what the copy in `.lox-copies/` has is taken over at unlock, and the copy
+  is never overwritten with less.
+- A missing `vault.json` is rebuilt from all temporary files and the copy, merged.
+  Before, the newest temporary file won, and an old one could bring a replaced
+  passphrase back. Temporary files older than `vault.json` are removed after every save.
+- Unlocking no longer fails when the app's own storage (IndexedDB) cannot be read or
+  written. `listVaults()` still lists the vaults in the default folder then.
+- `KeyDerivationError` (new export) is thrown when Argon2 could not run, for lack of
+  memory or because its code did not load. Before, that read as a wrong passphrase.
+- A file that could not be decrypted for a reason other than its content is no longer
+  replaced from a copy.
+- Changing the passphrase succeeds when the PIN cannot be removed afterwards. Before,
+  it was reported as failed although only the new passphrase opened the vault.
+- An index copy dated by a wrong clock no longer hides later ones: recovery merges all
+  copies that open, and the copy just written is never the one removed.
+- A restore never writes into a folder that already holds a vault, and a failed one
+  removes only what it added. `restoreFromBackup` and `restoreFromHandle` take
+  `{ shared }`, so a shared vault is known as one before its first unlock.
+- A failed read of this device's recipient keys is no longer taken for "none" and
+  written back.
+- New `VaultWriteLock`: a save of the index, a save of `vault.json` and a sync's merge of
+  either run one after the other.
+
+Backup and sync:
+
+- A sync no longer copies an older `vault.json` over a later one in the backup. Before,
+  a vault folder put back from an old copy could replace the backup's current key. A
+  backup index that does not open is reported, not overwritten.
+- "Keep them" after a mass deletion brings the documents back on every device: their
+  index entries get `restoredAt`, which wins over the deletion. Before, the entries
+  stayed deleted.
+- While a mass deletion waits for an answer, the indexes wait too.
+- Confirming a mass deletion removes only documents an index marks as deleted. Before,
+  it removed every file missing from the backup, the index included.
+- A backup run and a save of the app no longer overwrite each other's index.
+- A damaged document is replaced from the side that still has the synced copy.
+- A file other than a document that goes missing on one side is put back. Before, it
+  was deleted on the other.
+- Conflict copies made by the Dropbox, OneDrive, Google Drive, iCloud Drive, Nextcloud
+  and Synology clients are merged like Syncthing's. One copy that does not open no
+  longer keeps the others from being merged.
+- The sync trash is purged only when its name, its files' times and the run that first
+  saw it all say it is older than 30 days.
+- A restore stops when a file arrives shorter than the backup listed it.
+- A `vault.json` in the backup that does not check out is replaced by the vault's when
+  that one holds its key. Otherwise the run ends there, so nothing is uploaded under a key
+  the backup has no copy of.
+- A backup copy that the vault's replaces is kept in `.lox-trash` and reported in the
+  new `SyncReport.conflicts`.
+
+Storage providers:
+
+- A folder or file that could not be looked at is no longer taken for a missing or an
+  empty one. `listVaults()` rejects when the vaults folder cannot be listed, and
+  `lookup()` answers `reason: 'permission'` when the folder was refused.
+- `createCapacitorFs` takes the shell's own `stat`, `list` and `limits` (see
+  `atomicFileExtras`); an app with an `AtomicFile` plugin that has them gets them by
+  itself. Android's own answer "does not exist" for a file it may not read.
+- A write too large for the device fails with `FileTooLargeError` before anything is
+  written.
+- Google Drive: removing an entry moves it to the Drive trash, and a folder that is not
+  empty goes only with `recursive`. Before, it was deleted for good.
+- Google Drive: a create that is retried no longer leaves two files of one name, and
+  where there are two, every operation uses the same one.
+- Google Drive: a backup folder that is in the trash fails with
+  `DriveFolderTrashedError`. Before, it read as an empty backup.
+- Google Drive and OneDrive: large files are uploaded in sessions that resume. OneDrive
+  retries requests that were throttled or failed.
+- Every cloud request has a time limit.
+
+Single-file vault:
+
+- The previous version is kept as `<file>.bak` and opened when the vault file is missing
+  or damaged. Before, an interrupted save could leave a vault that no longer opened.
+- A damaged vault file is reported as `VaultDamagedError`. Before, it could look like a
+  wrong passphrase.
+- Locking no longer drops changes that could not be saved: `logout()` tries again, then
+  rejects with `VaultSaveFailedError` and the vault stays open.
+  `logout({ discardUnsaved: true })` locks anyway. `deleteVault` does and takes the same.
+- `createVault` refuses a path where only the backup of another vault is left.
+- A vault file changed by another program is kept as a conflict copy, not overwritten.
+- `VaultIO`: `write` takes `keepBackup`, `readBackup` and `keepAside` are new and
+  optional, and `exists` must reject when it could not look.
+
+`lox-decrypt.mjs`:
+
+- It goes on when a retired key does not open. Before, it stopped and decrypted nothing.
+- With `--damaged` it opens a vault whose signing key is damaged.
+- It writes the decrypted index as `index.json`, and deleted documents, the sync trash,
+  conflict copies and unfinished saves into folders of their own. Every file it did not
+  read is listed with the reason. Before, these were skipped without a word.
+- A document and a folder of the same name both come out, and no file is ever
+  overwritten.
+- It needs no package from Node 24.7 on, says which Node it needs, and refuses an output
+  folder inside the vault.
+
 ## 2.2.0 - 2026-12-30
 
 - A restore from a backup that is interrupted no longer leaves half a vault that passes

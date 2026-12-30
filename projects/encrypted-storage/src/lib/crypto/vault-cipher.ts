@@ -43,6 +43,22 @@ export class VaultCipherError extends Error {
   }
 }
 
+/**
+ * The value in a plaintext `VaultCipher.sealJson` made, once `open` has decrypted
+ * it. Apart from `open` for a caller that has to tell a file that does not
+ * authenticate from one whose content is not what it should be.
+ */
+export async function parseOpenedJson<T = any>(opened: ArrayBuffer): Promise<T> {
+  const plaintext = new Uint8Array(opened);
+  const json = isGzip(plaintext) ? await gunzip(plaintext) : plaintext;
+  return JSON.parse(new TextDecoder().decode(json));
+}
+
+/** Whether `e` is Web Crypto saying that a ciphertext does not authenticate under the key. */
+export function isAuthenticationFailure(e: unknown): boolean {
+  return (e as { name?: unknown } | null)?.name === 'OperationError';
+}
+
 /** The purpose a file name is encrypted under: the indexes have their own keys, anything else is `file`. */
 export function purposeOfFile(name: string): CipherPurpose {
   if (name === 'manifest.enc') return 'manifest';
@@ -130,8 +146,13 @@ export class VaultCipher {
     for (const key of this.keysFor(purpose)) {
       try {
         return await crypto.subtle.decrypt(params, key, body);
-      } catch {
-        // next key
+      } catch (e) {
+        // `OperationError` is AES-GCM saying this key does not authenticate
+        // the file: try the next one. Anything else is the decryption itself
+        // failing, such as no memory for a large file. That says nothing about
+        // the file, and passed off as "failed authentication" it would have a
+        // caller treat a good file as damaged.
+        if (!isAuthenticationFailure(e)) throw e;
       }
     }
     throw new VaultCipherError(`"${identity}" failed authentication: altered, moved or not this vault's`);
@@ -152,9 +173,7 @@ export class VaultCipher {
    * text never starts with the byte 0x1F, so the two cannot be confused.
    */
   async openJson<T = any>(purpose: CipherPurpose, identity: string, data: BufferSource): Promise<T> {
-    const plaintext = new Uint8Array(await this.open(purpose, identity, data));
-    const json = isGzip(plaintext) ? await gunzip(plaintext) : plaintext;
-    return JSON.parse(new TextDecoder().decode(json));
+    return parseOpenedJson<T>(await this.open(purpose, identity, data));
   }
 
   /** Whether `data` was sealed with the current DEK (not only a retired one). */

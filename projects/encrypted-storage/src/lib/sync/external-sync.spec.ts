@@ -1,6 +1,8 @@
 import {
+  conflictOriginal,
   isExternalSyncArtifact,
   isSyncConflictCopy,
+  originalNameForClientConflict,
   originalNameForConflict,
   RECOMMENDED_STIGNORE,
 } from './external-sync';
@@ -38,6 +40,87 @@ describe('external-sync', () => {
 
     it('should not match a name that merely mentions the suffix', () => {
       expect(isSyncConflictCopy('my.sync-conflict-notes.enc')).toBe(false);
+    });
+  });
+
+  describe('conflict copies of desktop sync clients', () => {
+    const DOC = '3f2b8c1e-9a4d-4e6f-8b7a-1c2d3e4f5a6b';
+
+    it('should recognise what Dropbox, OneDrive, Google Drive and iCloud Drive leave', () => {
+      const copies: [name: string, original: string][] = [
+        // Dropbox, also in the client's language, and the second of a day.
+        ["manifest (Ann's conflicted copy 2026-09-02).enc", 'manifest.enc'],
+        ['manifest (conflicted copy 2026-09-02).enc', 'manifest.enc'],
+        ['manifest (In Konflikt stehende Kopie von Ann 2026-09-02).enc', 'manifest.enc'],
+        ["assets (Ann's conflicted copy 2026-09-02 (1)).enc", 'assets.enc'],
+        ["vault (Ann's conflicted copy 2026-09-02).json", 'vault.json'],
+        // OneDrive: the computer name, then a number.
+        ['manifest-DESKTOP-4KJ2L1M.enc', 'manifest.enc'],
+        ['vault-LAPTOP-9QX.json', 'vault.json'],
+        ['assets-ANNS-PC-2.enc', 'assets.enc'],
+        // Google Drive for desktop, and its older client.
+        ['manifest (1).enc', 'manifest.enc'],
+        ['manifest[Conflict].enc', 'manifest.enc'],
+        ['manifest[Conflict 1].enc', 'manifest.enc'],
+        // iCloud Drive.
+        ['manifest 2.enc', 'manifest.enc'],
+        // Anything that says so.
+        ['manifest_DiskStation_Sep-02-101500-2026_Conflict.enc', 'manifest.enc'],
+        // A document, by its id.
+        [`${DOC} (1).enc`, `${DOC}.enc`],
+        [`${DOC}-DESKTOP-4KJ2L1M.enc`, `${DOC}.enc`],
+      ];
+      for (const [name, original] of copies) {
+        expect(originalNameForClientConflict(name), name).toBe(original);
+        expect(conflictOriginal(name), name).toBe(original);
+        expect(isSyncConflictCopy(name), name).toBe(true);
+        expect(isExternalSyncArtifact(name), name).toBe(true);
+      }
+    });
+
+    it('should not take a file of the app or the user for one', () => {
+      for (const name of [
+        // Not next to a vault file's name.
+        'report (1).enc',
+        'notes-DESKTOP-4KJ2L1M.enc',
+        "letter (Ann's conflicted copy 2026-09-02).enc",
+        'a1b2c3 (1).enc',
+        // Names an app may give a file of its own.
+        'assets-archive.enc',
+        'assets-2025.enc',
+        'manifest-v2.enc',
+        'manifest2.enc',
+        'manifestation.enc',
+        'vault-data.enc',
+        'vault-settings.json',
+        // The extension belongs to the name.
+        'vault (1).enc',
+        'manifest (1).json',
+        `${DOC}.enc`,
+        `${DOC}.pdf`,
+      ]) {
+        expect(originalNameForClientConflict(name), name).toBeNull();
+        expect(isSyncConflictCopy(name), name).toBe(false);
+        expect(isExternalSyncArtifact(name), name).toBe(false);
+      }
+    });
+
+    it('should not hang on a name made to be slow', () => {
+      const started = performance.now();
+      for (const part of ['(a)', ' (a)', '[a]', ' [a]', '(', '[', '-A', ' 1', '_conflic']) {
+        const name = `manifest${part.repeat(Math.floor(240 / part.length))}x.enc`;
+        expect(originalNameForClientConflict(name), name).toBeNull();
+      }
+      expect(performance.now() - started).toBeLessThan(1000);
+      expect(originalNameForClientConflict('manifest (1) (2).enc')).toBe('manifest.enc');
+    });
+
+    it('should leave Syncthing copies to originalNameForConflict', () => {
+      const name = 'manifest.sync-conflict-20260902-101500-ABCDEFG.enc';
+      expect(originalNameForClientConflict(name)).toBeNull();
+      expect(conflictOriginal(name)).toBe('manifest.enc');
+      // Deleting a vault goes by this one, which stays with Syncthing's names.
+      expect(originalNameForConflict('manifest (1).enc')).toBeNull();
     });
   });
 

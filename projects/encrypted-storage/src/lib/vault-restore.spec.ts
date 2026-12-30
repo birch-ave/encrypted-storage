@@ -146,6 +146,72 @@ describe('a restore that is interrupted', () => {
     expect(await service.listVaults()).toEqual([]);
   });
 
+  describe('into a folder that is there already', () => {
+    /** The store hands out the folder of that name as it is, as a native one did. */
+    const reuseFolders = () =>
+      vi.spyOn(store, 'connect').mockImplementation(async ({ name }: { name: string }) => {
+        if (!disk.has(name)) disk.set(name, new InMemoryDirectoryHandle(name));
+        return disk.get(name)!;
+      });
+
+    it('refuses one that holds a vault, and leaves it as it is', async () => {
+      const other = new InMemoryDirectoryHandle('Papers');
+      other.addFile('vault.json', JSON.stringify({ version: 4, id: 'other', name: 'Papers', keys: [] }));
+      other.addFile('manifest.enc', 'their index');
+      (await other.getDirectoryHandle('docs', { create: true })).addFile('x.enc', 'theirs');
+      disk.set('Papers', other);
+      // Not listed, so the restore does not find it as a vault of its own.
+      vi.spyOn(store, 'listVaults').mockResolvedValue([]);
+      reuseFolders();
+      const before = await filesIn(other);
+
+      await expect(restore()).rejects.toThrow(/already holds/);
+      expect(await filesIn(other)).toEqual(before);
+      expect(await other.readFile('vault.json')).toContain('"other"');
+      expect(await other.readFile('manifest.enc')).toBe('their index');
+      expect(kv.store.get('restores-in-progress') ?? []).toEqual([]);
+    });
+
+    it('refuses one that holds documents without a vault.json, which may be all that is left of a vault', async () => {
+      const other = new InMemoryDirectoryHandle('Papers');
+      (await other.getDirectoryHandle('docs', { create: true })).addFile('x.enc', 'theirs');
+      disk.set('Papers', other);
+      reuseFolders();
+
+      await expect(restore()).rejects.toThrow(/already holds/);
+      expect(await filesIn(other)).toEqual(['docs/x.enc']);
+    });
+
+    it('removes only what it added when it fails in a folder with other files', async () => {
+      const mine = new InMemoryDirectoryHandle('Papers');
+      mine.addFile('Tax 2025.pdf', '%PDF');
+      mine.addFile('old-backup.enc', 'made by another program');
+      disk.set('Papers', mine);
+      reuseFolders();
+      await onSecondDocument(() => Promise.reject(new Error('connection lost')));
+
+      await expect(restore()).rejects.toThrow('connection lost');
+      expect(await filesIn(mine)).toEqual(['Tax 2025.pdf', 'old-backup.enc']);
+    });
+
+    it('never clears such a folder after the app was killed midway', async () => {
+      const mine = new InMemoryDirectoryHandle('Papers');
+      mine.addFile('old-backup.enc', 'made by another program');
+      disk.set('Papers', mine);
+      reuseFolders();
+      await killedMidway();
+      reuseFolders();
+      await service.listVaults();
+      await restore().catch(() => {});
+      expect(await filesIn(mine)).toContain('old-backup.enc');
+    });
+  });
+
+  it('lists a vault that came with an invite as shared from the start', async () => {
+    await service.restoreFromHandle('google', asHandle(backup), { shared: true });
+    expect(kv.store.get('vault')).toMatchObject([{ shared: true }]);
+  });
+
   it('can be repeated after it failed', async () => {
     const spy = await onSecondDocument(() => Promise.reject(new Error('connection lost')));
     await restore().catch(() => {});

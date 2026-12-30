@@ -81,6 +81,10 @@ export class InMemoryFileHandle {
     this.#lastModified = nextMtime();
   }
 
+  _setLastModified(time: number) {
+    this.#lastModified = time;
+  }
+
   async getFile() {
     const bytes = this.#data;
     return {
@@ -175,6 +179,13 @@ export class InMemoryDirectoryHandle {
     if (!fh) throw new Error(`File "${name}" not found`);
     const file = await fh.getFile();
     return file.text();
+  }
+
+  /** Test helper: give a file the mtime `time`, as if it had last been written then. */
+  setFileTime(name: string, time: number): void {
+    const fh = this.#files.get(name);
+    if (!fh) throw new Error(`File "${name}" not found`);
+    fh._setLastModified(time);
   }
 
   /** Test helper: bump a file's mtime without changing its bytes. */

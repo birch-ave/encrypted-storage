@@ -1,5 +1,7 @@
 import { TestBed } from '@angular/core/testing';
+import { vi } from 'vitest';
 import { CryptoService } from '@birch-ave/encrypted-storage/local-file-vault';
+import { argon2, KeyDerivationError } from '../crypto/passphrase-kdf';
 import {
   generateOwnerKey,
   importSigner,
@@ -14,7 +16,7 @@ import {
   VaultKeySlot,
 } from '../vault.types';
 import { newTestRecipient } from './recipient-key.testing';
-import type { RecipientPublicKey } from './recipient-key';
+import { createRecipientKey, openRecipientKey, type RecipientPublicKey } from './recipient-key';
 import {
   activeSlots,
   allRecipientSlots,
@@ -69,6 +71,36 @@ describe('key slots', () => {
   function vault(keys: VaultKeySlot[]): VaultInfo {
     return { version: 4, ...CTX, name: 'v', ownerKey: publicOf(signingKey), metaSig: '', keys };
   }
+
+  describe('a key that could not be derived', () => {
+    afterEach(() => vi.restoreAllMocks());
+    const noMemory = () =>
+      vi.spyOn(argon2, 'hash').mockRejectedValue(new RangeError('WebAssembly: out of memory'));
+
+    it('is an error of its own for an owner slot, not a wrong passphrase', async () => {
+      const slot = await ownerSlot('correct horse');
+      noMemory();
+      await expect(unwrapWithPassphrase(crypto, slot, 'correct horse')).rejects.toBeInstanceOf(
+        KeyDerivationError,
+      );
+    });
+
+    it('is an error of its own for a recipient key, too', async () => {
+      const { stored } = await createRecipientKey(crypto, 'correct horse', KDF);
+      expect(await openRecipientKey(crypto, stored, 'wrong horse')).toBeNull();
+      noMemory();
+      await expect(openRecipientKey(crypto, stored, 'correct horse')).rejects.toBeInstanceOf(
+        KeyDerivationError,
+      );
+    });
+
+    it('a slot whose salt or envelope is damaged still just does not open', async () => {
+      const slot = await ownerSlot('correct horse');
+      expect(await unwrapWithPassphrase(crypto, { ...slot, saltB64: '%%%' }, 'correct horse')).toBeNull();
+      const damaged = { ...slot, wrappedDek: { ...slot.wrappedDek, data: '%%%' } };
+      expect(await unwrapWithPassphrase(crypto, damaged, 'correct horse')).toBeNull();
+    });
+  });
 
   describe('passphrase slots', () => {
     it('gives the DEK and the signing key back to the right passphrase', async () => {

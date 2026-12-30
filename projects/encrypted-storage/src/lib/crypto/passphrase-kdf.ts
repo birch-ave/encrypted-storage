@@ -51,25 +51,60 @@ export function isAcceptableArgon2(p: Partial<Argon2Params>): p is Argon2Params 
   );
 }
 
-/** An AES-256-GCM key-encryption key from a passphrase, via Argon2id. */
+/**
+ * Thrown when the key could not be derived from the passphrase at all: the
+ * Argon2 code failed to load, or the device had no memory for it.
+ *
+ * It says nothing about the passphrase. Reported as "wrong passphrase", a
+ * device short of memory would tell its owner that the right passphrase no
+ * longer opens the vault. The message is a translation key.
+ */
+export class KeyDerivationError extends Error {
+  readonly code = 'KEY_DERIVATION_FAILED';
+  constructor(cause?: unknown) {
+    super('dox.app.login.unlock.error-key-derivation', { cause });
+    this.name = 'KeyDerivationError';
+  }
+}
+
+/** How the key is derived; replaced in tests that make the derivation fail. */
+export const argon2 = {
+  async hash(passphrase: string, salt: Uint8Array, params: Argon2Params): Promise<Uint8Array> {
+    // Loaded on first use: the WASM is only needed to unlock, not to start the app.
+    const { argon2id } = await import('hash-wasm');
+    return argon2id({
+      password: passphrase.normalize('NFC'),
+      salt,
+      parallelism: params.parallelism,
+      iterations: params.passes,
+      memorySize: params.memoryKiB,
+      hashLength: 32,
+      outputType: 'binary',
+    });
+  },
+};
+
+/**
+ * An AES-256-GCM key-encryption key from a passphrase, via Argon2id.
+ *
+ * Throws `KeyDerivationError` when the derivation itself fails, whatever the
+ * passphrase.
+ */
 export async function deriveArgon2Kek(
   passphrase: string,
   salt: Uint8Array,
   params: Argon2Params,
 ): Promise<CryptoKey> {
   if (!isAcceptableArgon2(params)) throw new Error('Unacceptable key-derivation parameters');
-  // Loaded on first use: the WASM is only needed to unlock, not to start the app.
-  const { argon2id } = await import('hash-wasm');
-  const bytes = await argon2id({
-    password: passphrase.normalize('NFC'),
-    salt,
-    parallelism: params.parallelism,
-    iterations: params.passes,
-    memorySize: params.memoryKiB,
-    hashLength: 32,
-    outputType: 'binary',
-  });
-  const raw = new Uint8Array(bytes.length);
-  raw.set(bytes);
-  return crypto.subtle.importKey('raw', raw, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  try {
+    const bytes = await argon2.hash(passphrase, salt, params);
+    const raw = new Uint8Array(bytes.length);
+    raw.set(bytes);
+    return await crypto.subtle.importKey('raw', raw, { name: 'AES-GCM', length: 256 }, false, [
+      'encrypt',
+      'decrypt',
+    ]);
+  } catch (e) {
+    throw new KeyDerivationError(e);
+  }
 }
