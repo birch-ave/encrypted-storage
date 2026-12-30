@@ -1,6 +1,7 @@
 import { TestBed } from '@angular/core/testing';
 import { vi } from 'vitest';
 import {
+  CryptoService,
   PersistenceService,
   QuickUnlockService,
   VaultCorruptError,
@@ -13,7 +14,7 @@ import { StorageService } from './storage/storage.service';
 import { StoredTokenUnusableError } from './storage/storage-provider';
 import { NoRecipientSlotError, VaultService } from './vault.service';
 import { generateOwnerKey, importSigner, publicOf } from './crypto/owner-signature';
-import { VAULT_KDF_PARAMS } from './crypto/passphrase-kdf';
+import { deriveArgon2Kek, VAULT_KDF_PARAMS } from './crypto/passphrase-kdf';
 import { VaultCipherError } from './crypto/vault-cipher';
 import { signSlot } from './sharing/key-slots';
 import { signMeta } from './sharing/vault-trust';
@@ -42,6 +43,9 @@ class FakePersistence {
   }
   async set<T>(key: string, value: T): Promise<void> {
     this.#store.set(key, value);
+  }
+  clear(): void {
+    this.#store.clear();
   }
   async delete(key: string): Promise<void> {
     this.#store.delete(key);
@@ -590,9 +594,11 @@ describe('VaultService', () => {
           "manifest.enc (Ann's conflicted copy).2026-01-01",
           'manifest.enc.2026-01-01.tmp-4711-3',
           'vault.sync-conflict-20260101-101500-ABCDEFG.json',
+          'share-key-1a2b3c4d5e6f.sync-conflict-20260101-101500-ABCDEFG.json',
+          'share-key-1a2b3c4d5e6f.json.tmp-4711-5',
         ];
         const old = Date.now() - 8 * 24 * 60 * 60 * 1000;
-        for (const name of [...left, 'manifest.enc.2026-01-02', 'later-version.enc.2026-01-01']) {
+        for (const name of [...left, 'manifest.enc.2026-01-02', 'later-version.enc.2026-01-01', 'share-key-1a2b3c4d5e6f.json']) {
           copies.addFile(name, 'x');
           const fh = await copies.getFileHandle(name);
           const file = await fh.getFile();
@@ -613,6 +619,8 @@ describe('VaultService', () => {
             'manifest.enc.2026-12-01.tmp-4711-4',
             // Not from this version: left alone.
             'later-version.enc.2026-01-01',
+            // The only copy of a recipient's key.
+            'share-key-1a2b3c4d5e6f.json',
             'vault.json',
           ].sort(),
         );
@@ -1319,6 +1327,147 @@ describe('VaultService', () => {
       await relock();
       await service.initializeVault({ type: 'secret', secret: RECIPIENT_PASSPHRASE });
       expect(service.activeSlotId()).toBe(slotId);
+    });
+
+    describe("when the app's storage was cleared", () => {
+      const store = () => TestBed.inject(PersistenceService) as unknown as FakePersistence;
+      const unlock = (secret = RECIPIENT_PASSPHRASE) => service.initializeVault({ type: 'secret', secret });
+      const copies = async (d = dir) => {
+        const folder = await d.getDirectoryHandle('.lox-copies');
+        return { folder, keys: (await names(folder)).filter((n) => n.startsWith('share-key')) };
+      };
+
+      /** A vault the recipient has opened once, then everything the app stored lost. */
+      async function joinedThenCleared(role: 'reader' | 'writer' = 'writer') {
+        const { slotId } = await ownerWithRecipient(role);
+        const sealed = await service.encryptBinary(text('hello'), 'doc', 'd1');
+        await relock();
+        await unlock();
+        service.logout();
+        store().clear();
+        await select();
+        return { slotId, sealed };
+      }
+
+      it.each(['reader', 'writer'] as const)('a %s still opens the vault with their passphrase', async (role) => {
+        const { sealed } = await joinedThenCleared(role);
+        await unlock();
+        expect(service.role()).toBe(role);
+        expect(await read(sealed, 'd1')).toBe('hello');
+      });
+
+      it('opening it puts the key and the owner key back into the storage', async () => {
+        await joinedThenCleared();
+        await unlock();
+        expect(await service.joinKeys()).toHaveLength(1);
+
+        await dir.removeEntry('.lox-copies');
+        await relock();
+        await unlock();
+        expect((await copies()).keys).toHaveLength(1);
+      });
+
+      it('the first join keeps the key too', async () => {
+        const { slotId } = await ownerWithRecipient('reader');
+        const info = await vaultJson(dir);
+        const ownerKeyFingerprint = (await service.ownerKeyFingerprint())!;
+        // The recipient's own copy of the vault, never opened before.
+        const mine = new InMemoryDirectoryHandle('mine');
+        mine.addFile('vault.json', JSON.stringify(info));
+        await store().del(`owner-key:${info.id}`);
+        await select(mine);
+        expect(service.hasFreshJoinKey()).toBe(true);
+        await service.initializeVault({
+          type: 'recipient',
+          passphrase: RECIPIENT_PASSPHRASE,
+          slotId,
+          ownerKeyFingerprint,
+        });
+
+        service.logout();
+        store().clear();
+        await select(mine);
+        await unlock();
+        expect(service.isReadOnly()).toBe(true);
+      });
+
+      it('a wrong passphrase is still a wrong passphrase', async () => {
+        await joinedThenCleared();
+        await expect(unlock('not it')).rejects.toThrow(/wrong passphrase/i);
+        expect(service.isReady()).toBe(false);
+      });
+
+      it('the copy holds the private key only wrapped, and survives a re-key by the owner', async () => {
+        const { slotId } = await joinedThenCleared();
+        const { folder, keys } = await copies();
+        const kept = await fileText(folder, keys[0]);
+        expect(kept).not.toContain(RECIPIENT_PASSPHRASE);
+        expect(kept).not.toContain('"d"');
+
+        // The owner revokes someone else.
+        await service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE });
+        const other = await service.createJoinKey('another recipient passphrase');
+        const invite = await service.createInvite({ key: other.publicKey }, { role: 'reader' });
+        await service.revokeInvite(invite.slotId);
+        service.logout();
+        store().clear();
+        await select();
+        await unlock();
+        expect(service.activeSlotId()).toBe(slotId);
+      });
+
+      it('a vault.json re-signed with a foreign owner key is still refused', async () => {
+        await joinedThenCleared();
+        const evil = await generateOwnerKey();
+        const signer = await importSigner(evil);
+        const info = await vaultJson(dir);
+        const signed = await Promise.all(info.keys.map(({ sig: _sig, ...s }) => signSlot(signer, info, s)));
+        const base = { ...info, ownerKey: publicOf(evil), keys: signed };
+        const { folder } = await copies();
+        const forged = JSON.stringify({ ...base, metaSig: await signMeta(signer, base) });
+        dir.addFile('vault.json', forged);
+        folder.addFile('vault.json', forged);
+        await expect(unlock()).rejects.toBeInstanceOf(VaultTamperedError);
+      });
+
+      it('a copy from another vault says nothing about the owner of this one', async () => {
+        await joinedThenCleared();
+        const { folder, keys } = await copies();
+        const copy = JSON.parse(await fileText(folder, keys[0]));
+        const info = await vaultJson(dir);
+        // Same key and passphrase, sealed for another vault id.
+        const crypto = TestBed.inject(CryptoService);
+        const params = { memoryKiB: copy.memoryKiB, passes: copy.passes, parallelism: copy.parallelism };
+        const kek = await deriveArgon2Kek(RECIPIENT_PASSPHRASE, crypto.b64dec(copy.saltB64), params);
+        copy.ownerKeyEnvelope = await crypto.encryptBytes(
+          text(JSON.stringify({ vault: 'another vault', ownerKey: info.ownerKey })),
+          kek,
+        );
+        folder.addFile(keys[0], JSON.stringify(copy));
+        await expect(unlock()).rejects.toBeInstanceOf(VaultTamperedError);
+      });
+
+      it('the recipient is still told that the share ended', async () => {
+        const { slotId } = await joinedThenCleared();
+        await service.initializeVault({ type: 'passphrase', passphrase: PASSPHRASE });
+        await service.revokeInvite(slotId);
+        service.logout();
+        store().clear();
+        await select();
+        await expect(unlock()).rejects.toBeInstanceOf(VaultAccessEndedError);
+      });
+
+      it('a copy that cannot be written does not keep the vault closed', async () => {
+        await ownerWithRecipient();
+        await relock();
+        const original = dir.getDirectoryHandle.bind(dir);
+        vi.spyOn(dir, 'getDirectoryHandle').mockImplementation(async (name, options) => {
+          if (name === '.lox-copies' && options?.create) throw new Error('disk full');
+          return original(name, options);
+        });
+        await unlock();
+        expect(service.isReady()).toBe(true);
+      });
     });
 
     describe('revoking re-keys the vault', () => {

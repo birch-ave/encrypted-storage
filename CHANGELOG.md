@@ -11,6 +11,11 @@ Versions follow [Semantic Versioning](https://semver.org).
 - A restore fails when a file did not arrive whole.
 - `deleteVaultByHandle` with `deleteBackups` never deletes the backup of a vault that
   someone else shared. It is the owner's folder, and is reported in `backupFailures`.
+- A shared vault still opens with the recipient's passphrase after the app's storage was
+  cleared. The recipient's key was only kept there; now a copy, wrapped under the
+  passphrase, is also in `.lox-copies/` of the recipient's vault folder. It is written
+  the next time the vault is opened, and never backed up. `lox-decrypt.mjs` opens shared
+  vaults with it.
 
 ## 2.1.1 - 2026-12-30
 

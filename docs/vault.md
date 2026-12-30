@@ -236,12 +236,13 @@ vault, purpose and identity.
   .lox-copies/        second copies of the key files; never backed up
     vault.json                    the same as <vault>/vault.json
     manifest.enc.<YYYY-MM-DD>     manifest.enc as last saved that day, seven at most
+    share-key-<check code>.json   a recipient's share key; only on the recipient's device
 ```
 
 The files in `.lox-copies/` are byte for byte what the vault held: a copy of the
 index still has `manifest.enc` as its identity in the AAD. The copy of the current
 day is written after every save, once `manifest.enc` itself is complete. See
-[Damaged files](#damaged-files).
+[Damaged files](#damaged-files) and [Share key](#share-key).
 
 What `manifest.enc` and `assets.enc` contain is up to the app; to the library
 they are encrypted, gzip-compressed UTF-8 JSON (see
@@ -523,6 +524,11 @@ No slot opens: wrong passphrase.
 
 If the device's key appears only in a tombstone, access has ended.
 
+Every unlock keeps the recipient key and the owner key in both places: on the device
+and in the [share key](#share-key) file. When the device has lost its own (the app's
+storage was cleared, the app was reinstalled), the file stands in for both: steps 1 and
+4 use what the passphrase opens in it.
+
 ### Reading a file
 
 Derive the subkey of the file's purpose from the current DEK, check the 5-byte
@@ -543,6 +549,30 @@ corrupt, has been moved, or belongs to another vault.
 - The damaged file is kept as `<name>.sync-conflict-<date>-<time>-LOX.<ext>` and
   merged back if it ever opens: it can also be another device's version whose key
   has not arrived yet.
+
+### Share key
+
+`.lox-copies/share-key-<check code>.json` holds a recipient key as the device stores it
+(`recipient-keys` in [Device-local state](#device-local-state)), and one more field. The
+check code in the name is the recipient's, in lowercase and without spaces.
+
+```jsonc
+{
+  "publicKey": { "kty": "EC", "crv": "P-256", "x": "…", "y": "…" },
+  "kdf": "ARGON2ID", "memoryKiB": 65536, "passes": 3, "parallelism": 1, "saltB64": "…",
+  "wrappedPrivateKey": { "v": 1, "algo": "AES-GCM", "iv": "…", "data": "…" },
+  "createdAt": "2026-12-06T10:15:00.000Z",
+  "ownerKeyEnvelope": { "v": 1, "algo": "AES-GCM", "iv": "…", "data": "…" }
+}
+```
+
+`ownerKeyEnvelope` is the JSON `{ "vault": "<vault id>", "ownerKey": { … } }` under the same
+KEK as the private key. Whoever can write to the folder but does not know the passphrase
+can therefore not name another owner key, and an envelope for another vault is refused.
+
+The file is never backed up, so neither the owner nor the cloud provider gets it. It is as
+strong as the recipient's passphrase, like an owner slot is as strong as the owner's: with a
+copy of the vault folder, the passphrase can be guessed offline.
 
 ### Creating a vault
 
@@ -589,7 +619,9 @@ unlock secret against the new slots, and locks itself if that fails.
 
 Sharing is two messages, neither of them secret. An invite that itself opened the
 vault would work for whoever intercepted it; here only the recipient's private
-key does, and that never leaves their device.
+key does, and that never leaves their device. It is kept there in the app's storage and,
+after the first unlock, next to the vault as the [share key](#share-key), both times
+wrapped under the recipient's passphrase.
 
 **Join request** (recipient → owner): the recipient's device generates an ECDH
 P-256 key pair, stores the private half wrapped under a passphrase the recipient

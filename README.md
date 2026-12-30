@@ -262,7 +262,7 @@ This drops the keys from memory and runs all registered cleanup callbacks.
 Every file in a vault is encrypted with one random AES-256-GCM data key (DEK). The DEK is never derived from a secret; instead, each way into the vault is a *key slot* in `vault.json` holding the DEK wrapped by a key of its own:
 
 - the owner's passphrase slot — Argon2id (64 MiB, 3 passes, random 32-byte salt) stretches the passphrase into the wrapping key, which also wraps the owner's signing key;
-- recipient slots, one per share — the DEK wrapped to the public key (ECDH P-256) the recipient's device sent in a *join request*: an ephemeral key agreement, HKDF, AES-GCM. Only the device holding the private key opens it; that key stays on the device, wrapped under a passphrase the recipient picked (Argon2id).
+- recipient slots, one per share — the DEK wrapped to the public key (ECDH P-256) the recipient's device sent in a *join request*: an ephemeral key agreement, HKDF, AES-GCM. Only the device holding the private key opens it; that key stays on the device, wrapped under a passphrase the recipient picked (Argon2id): in the app's storage and, so that clearing that storage locks nobody out, in `.lox-copies/` of the vault folder.
 
 A wrong passphrase fails the AES-GCM authentication of every slot it is tried against. Changing the passphrase rewrites one slot and re-encrypts nothing.
 

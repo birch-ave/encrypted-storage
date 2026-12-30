@@ -13,7 +13,8 @@ import { toBytes } from '../crypto/vault-cipher';
  * holds the private key can open the slot.
  *
  * The private key never leaves that device. It is stored wrapped under a
- * passphrase the recipient chose, stretched with Argon2id like the owner's.
+ * passphrase the recipient chose, stretched with Argon2id like the owner's: in
+ * the app's storage, and next to the vault it opens (`share-key-copy.ts`).
  */
 
 /** The public half, as carried in a join request and stored in the slot. */
@@ -35,6 +36,14 @@ export interface StoredRecipientKey {
   /** The private key (JWK, JSON), wrapped by the passphrase's key-encryption key. */
   wrappedPrivateKey: AesGcmEnvelope;
   createdAt: string;
+}
+
+/** A recipient key opened with its passphrase. */
+export interface OpenedRecipientKey {
+  stored: StoredRecipientKey;
+  privateKey: CryptoKey;
+  /** What the passphrase gives; wraps the private key. */
+  kek: CryptoKey;
 }
 
 /** What the owner writes into a recipient slot to wrap the DEK to a recipient key. */
@@ -101,7 +110,7 @@ export async function createRecipientKey(
   cryptoService: CryptoService,
   passphrase: string,
   params: Argon2Params,
-): Promise<{ stored: StoredRecipientKey; privateKey: CryptoKey }> {
+): Promise<OpenedRecipientKey> {
   const pair = await crypto.subtle.generateKey(ECDH, true, ['deriveBits']);
   const jwk = await crypto.subtle.exportKey('jwk', pair.privateKey);
   const publicKey: RecipientPublicKey = { kty: 'EC', crv: 'P-256', x: jwk.x!, y: jwk.y! };
@@ -121,24 +130,24 @@ export async function createRecipientKey(
     wrappedPrivateKey,
     createdAt: new Date().toISOString(),
   };
-  return { stored, privateKey: await importPrivate({ ...publicKey, d: jwk.d! }) };
+  return { stored, privateKey: await importPrivate({ ...publicKey, d: jwk.d! }), kek };
 }
 
 /**
- * The private key of a stored recipient key, or null when the passphrase is
+ * A stored recipient key, opened, or null when the passphrase is
  * wrong (AES-GCM says so) or the stored cost is out of bounds.
  */
 export async function openRecipientKey(
   cryptoService: CryptoService,
   stored: StoredRecipientKey,
   passphrase: string,
-): Promise<CryptoKey | null> {
+): Promise<OpenedRecipientKey | null> {
   if (stored.kdf !== 'ARGON2ID' || !isAcceptableArgon2(stored)) return null;
   try {
     const kek = await deriveArgon2Kek(passphrase, cryptoService.b64dec(stored.saltB64), stored);
     const jwk = JSON.parse(new TextDecoder().decode(await cryptoService.decryptBytes(stored.wrappedPrivateKey, kek)));
     if (!sameRecipientKey(jwk, stored.publicKey) || typeof jwk.d !== 'string') return null;
-    return await importPrivate(jwk);
+    return { stored, privateKey: await importPrivate(jwk), kek };
   } catch {
     return null;
   }

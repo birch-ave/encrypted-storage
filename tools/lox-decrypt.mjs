@@ -19,6 +19,10 @@
  * the copies LOX keeps in .lox-copies. A document no index lists is written to
  * "Not in the index", named by its id.
  *
+ * A vault someone shared with you: use the passphrase you chose when you joined.
+ * It works on the vault folder of the device you joined with, which keeps your
+ * share key in .lox-copies, and not on a backup.
+ *
  * It refuses to go on, and decrypts nothing, when any signature in vault.json is
  * invalid and there is no intact copy. With --damaged it goes on all the same:
  * for your own vault, when nothing else is left. The exit code is 0 only when every
@@ -334,6 +338,37 @@ async function unlockOwnerSlot(vault, passphrase) {
   return null;
 }
 
+/**
+ * For a vault someone shared with you: the passphrase opens the share key LOX keeps
+ * next to the vault (.lox-copies/share-key-*.json), and that key a recipient slot.
+ *   KEK = HKDF-SHA256(ECDH(share key, slot.ephemeralKey), slot salt, "lox/4/recipient-ecdh")
+ */
+async function unlockRecipientSlot(vaultDir, vault, passphrase) {
+  const ECDH = { name: 'ECDH', namedCurve: 'P-256' };
+  const files = (await list(vaultDir, COPIES)).filter((n) => /^share-key-[0-9a-f]{12}\.json$/.test(n));
+  for (const name of files) {
+    try {
+      const key = JSON.parse(text(await readVaultFile(vaultDir, COPIES, name)));
+      const slot = vault.keys.find(
+        (s) => s.kind === 'recipient' && isLive(s) && s.recipientKey?.x === key.publicKey.x && s.recipientKey.y === key.publicKey.y,
+      );
+      if (!slot || key.kdf !== 'ARGON2ID' || !argon2CostAcceptable(key)) continue;
+      const kek = await argon2Kek(passphrase, key);
+      const jwk = JSON.parse(text(await openEnvelope(key.wrappedPrivateKey, kek)));
+      const sealed = JSON.parse(text(await openEnvelope(key.ownerKeyEnvelope, kek)));
+      const priv = await subtle.importKey('jwk', jwk, ECDH, false, ['deriveBits']);
+      const { kty, crv, x, y } = slot.ephemeralKey;
+      const ephemeral = await subtle.importKey('jwk', { kty, crv, x, y }, ECDH, false, []);
+      const shared = await subtle.deriveBits({ name: 'ECDH', public: ephemeral }, priv, 256);
+      const dek = await openEnvelope(slot.wrappedDek, await hkdfAesKey(shared, b64(slot.saltB64), 'lox/4/recipient-ecdh'));
+      return { slot, dek, ownerKey: sealed.vault === vault.id ? sealed.ownerKey : null };
+    } catch {
+      // wrong passphrase, or a damaged file
+    }
+  }
+  return null;
+}
+
 /** True when the private key from the owner slot is the private half of `ownerKey`. */
 async function signingKeyMatches(signingKey, ownerKey) {
   if (signingKey.x !== ownerKey.x || signingKey.y !== ownerKey.y) return false;
@@ -448,22 +483,31 @@ async function main() {
   }
   if (invalid) console.log('Going on with a damaged vault.json, as asked. What opens is still your data: AES-GCM checks it.');
 
-  // 3. Open an owner slot with the passphrase.
+  // 3. Open an owner slot with the passphrase, or a recipient slot with the share key it opens.
   const passphrase = await askPassphrase();
-  const opened = await unlockOwnerSlot(vault, passphrase);
+  const asOwner = await unlockOwnerSlot(vault, passphrase);
+  const opened = asOwner ?? (await unlockRecipientSlot(vaultDir, vault, passphrase));
   if (!opened) {
-    console.log('No owner slot opens with this passphrase.');
+    console.log('No slot opens with this passphrase.');
     process.exit(1);
   }
-  console.log(`Opened owner slot ${opened.slot.id} (Argon2id ${opened.slot.memoryKiB / 1024} MiB, ${opened.slot.passes} passes)`);
+  console.log(
+    asOwner
+      ? `Opened owner slot ${opened.slot.id} (Argon2id ${opened.slot.memoryKiB / 1024} MiB, ${opened.slot.passes} passes)`
+      : `Opened recipient slot ${opened.slot.id} (${shown(opened.slot.role)}) with your share key`,
+  );
 
-  // 4. The owner key comes from inside the slot, not from the file. Check the file against it.
-  if (await signingKeyMatches(opened.signingKey, vault.ownerKey).catch(() => false)) {
-    console.log(`Owner key ${await fingerprint(vault.ownerKey)}: matches the private key inside your slot`);
+  // 4. The owner key comes from what the passphrase opened, not from the file. Check the file against it.
+  const source = asOwner ? 'inside your slot' : 'kept with your share key';
+  const ownerKeyOk = asOwner
+    ? await signingKeyMatches(opened.signingKey, vault.ownerKey).catch(() => false)
+    : opened.ownerKey?.x === vault.ownerKey.x && opened.ownerKey.y === vault.ownerKey.y;
+  if (ownerKeyOk) {
+    console.log(`Owner key ${await fingerprint(vault.ownerKey)}: matches the ${asOwner ? 'private key' : 'one'} ${source}`);
   } else if (goOn) {
-    console.log('The owner key in vault.json is not the one inside your slot.');
+    console.log(`The owner key in vault.json is not the one ${source}.`);
   } else {
-    throw new Error('vault.json names an owner key that is not the one inside your slot: it was replaced');
+    throw new Error(`vault.json names an owner key that is not the one ${source}: it was replaced`);
   }
 
   // 5. The data key, and the keys it replaced.

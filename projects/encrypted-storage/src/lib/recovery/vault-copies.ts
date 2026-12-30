@@ -11,6 +11,7 @@ import { assertSupportedVaultFormat, type VaultInfo } from '../vault.types';
  *     .lox-copies/
  *       vault.json                   the current one
  *       manifest.enc.<YYYY-MM-DD>    earlier versions, one per day
+ *       share-key-<check code>.json  shared vaults only; see `share-key-copy.ts`
  *
  * The dot keeps the folder out of backups and listings, like `.lox-trash`.
  *
@@ -33,7 +34,7 @@ const VAULT_JSON = 'vault.json';
 export const isNotFound = (e: unknown): boolean =>
   (e as { name?: unknown } | null)?.name === 'NotFoundError';
 
-async function readBytes(
+export async function readBytes(
   dir: FileSystemDirectoryHandle,
   name: string,
 ): Promise<Uint8Array<ArrayBuffer>> {
@@ -41,7 +42,7 @@ async function readBytes(
   return new Uint8Array(await file.arrayBuffer());
 }
 
-async function writeBytes(
+export async function writeBytes(
   dir: FileSystemDirectoryHandle,
   name: string,
   data: Uint8Array<ArrayBuffer>,
@@ -52,14 +53,14 @@ async function writeBytes(
   await writable.close();
 }
 
-async function namesIn(dir: FileSystemDirectoryHandle): Promise<string[]> {
+export async function namesIn(dir: FileSystemDirectoryHandle): Promise<string[]> {
   const names: string[] = [];
   for await (const entry of dir as unknown as AsyncIterable<[string, unknown]>) names.push(entry[0]);
   return names;
 }
 
 /** The copies folder, or null when the vault has none. */
-async function copiesDir(dir: FileSystemDirectoryHandle): Promise<FileSystemDirectoryHandle | null> {
+export async function copiesDir(dir: FileSystemDirectoryHandle): Promise<FileSystemDirectoryHandle | null> {
   try {
     return await dir.getDirectoryHandle(VAULT_COPIES_DIR, { create: false });
   } catch (e) {
@@ -141,9 +142,10 @@ export async function saveIndexCopy(
  * names made from those of this version: a later one may keep more here.
  */
 async function removeLeftovers(copies: FileSystemDirectoryHandle, file: string): Promise<void> {
-  const ours = new Set([VAULT_JSON, ...(await indexCopies(copies, file))]);
+  const isOurs = (n: string) => n === VAULT_JSON || /^share-key-\w+\.json$/.test(n);
+  const ours = new Set(await indexCopies(copies, file));
   for (const name of await namesIn(copies)) {
-    if (ours.has(name) || !/^(manifest|vault)\b/.test(name)) continue;
+    if (ours.has(name) || isOurs(name) || !/^(manifest|vault|share-key)\b/.test(name)) continue;
     try {
       const { lastModified } = await (await copies.getFileHandle(name, { create: false })).getFile();
       if (Date.now() - lastModified > LEFTOVER_KEPT_MS) await copies.removeEntry(name);

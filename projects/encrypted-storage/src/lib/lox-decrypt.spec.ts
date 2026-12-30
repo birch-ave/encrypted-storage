@@ -225,12 +225,41 @@ describe('lox-decrypt.mjs on vaults written by VaultService', () => {
       await copyToDisk(dir, vaultDir());
 
       const old = await run(PASSPHRASE);
-      expect(old.output).toContain('No owner slot opens');
+      expect(old.output).toContain('No slot opens');
       expect(old.code).toBe(1);
       expect(await recovered()).toEqual({});
 
       expect((await run(NEW_PASSPHRASE)).code).toBe(0);
       expect(await recovered()).toEqual({ 'a.txt': 'a' });
+    });
+  });
+
+  describe('a vault someone else shared', () => {
+    const RECIPIENT = 'recipient passphrase';
+
+    beforeEach(async () => {
+      await addDocument('a.txt', 'a');
+      const join = await service.createJoinKey(RECIPIENT);
+      await service.createInvite({ key: join.publicKey, label: 'Ann' }, { role: 'reader' });
+      service.logout();
+      await service.openVault(dir as unknown as FileSystemDirectoryHandle);
+      await service.initializeVault({ type: 'secret', secret: RECIPIENT });
+      await copyToDisk(dir, vaultDir());
+    });
+
+    it("opens with the recipient's passphrase", async () => {
+      const { code, output } = await run(RECIPIENT);
+      expect(output).toMatch(/Opened recipient slot/);
+      expect(output).toMatch(/matches the one kept with your share key/);
+      expect(code).toBe(0);
+      expect(await recovered()).toEqual({ 'a.txt': 'a' });
+    });
+
+    it('refuses a wrong passphrase', async () => {
+      const { code, output } = await run('not it');
+      expect(output).toMatch(/No slot opens with this passphrase/);
+      expect(code).toBe(1);
+      expect(await recovered()).toEqual({});
     });
   });
 
@@ -351,7 +380,7 @@ describe('lox-decrypt.mjs on vaults written by VaultService', () => {
         );
       });
       const output = await expectRefused(/Argon2 cost out of bounds/);
-      expect(output).toContain('No owner slot opens');
+      expect(output).toContain('No slot opens');
     });
   });
 

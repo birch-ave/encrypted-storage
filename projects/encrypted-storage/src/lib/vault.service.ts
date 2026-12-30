@@ -66,8 +66,10 @@ import {
   recipientCheckCode,
   sameRecipientKey,
   type RecipientPublicKey,
+  type OpenedRecipientKey,
   type StoredRecipientKey,
 } from './sharing/recipient-key';
+import { ownerKeyIn, readShareKeyCopies, saveShareKeyCopy, storedKeyOf } from './sharing/share-key-copy';
 import { openRetiredKeys, retireKeys } from './sharing/retired-keys';
 import {
   canonicalJson,
@@ -141,6 +143,8 @@ export class NoRecipientSlotError extends Error {
   }
 }
 
+const WRONG_SHARE_PASSPHRASE = 'Wrong passphrase for the share key on this device';
+
 /** What resolving credentials against a vault produced. */
 interface ResolvedVaultKey {
   /** Raw bytes of the vault's data-encryption key. */
@@ -154,6 +158,8 @@ interface ResolvedVaultKey {
   ownerKey: OwnerPublicKey;
   /** `vault.json` with everything unsigned removed. */
   info: VaultInfo;
+  /** The recipient's key, when a recipient slot opened the vault. */
+  shareKey?: OpenedRecipientKey;
   /** The owner's signing key, when the owner's own slot opened the vault. */
   signingKey?: OwnerPrivateKey;
   /** True when `info` differs from what was on disk and should be written back. */
@@ -242,7 +248,7 @@ export class VaultService {
    * with the passphrase that wraps it — so joining right after does not ask
    * for the passphrase again. Memory only; gone on reload.
    */
-  #freshRecipientKey: { publicKey: RecipientPublicKey; privateKey: CryptoKey; passphrase: string } | null = null;
+  #freshRecipientKey: (OpenedRecipientKey & { passphrase: string }) | null = null;
   /**
    * The secret that unlocked the current vault — the owner's or the
    * recipient's passphrase — cached in memory only while unlocked so a
@@ -1174,10 +1180,11 @@ export class VaultService {
    */
   async createJoinKey(passphrase: string): Promise<JoinKeyView> {
     if (!passphrase) throw new Error('Passphrase must not be empty');
-    const { stored, privateKey } = await createRecipientKey(this.#crypto, passphrase, this.#kdfParams);
+    const made = await createRecipientKey(this.#crypto, passphrase, this.#kdfParams);
+    const { stored } = made;
     const keys = await this.#storedRecipientKeys();
     await this.#kv.set(RECIPIENT_KEYS_KEY, [...keys, stored]);
-    this.#freshRecipientKey = { publicKey: stored.publicKey, privateKey, passphrase };
+    this.#freshRecipientKey = { ...made, passphrase };
     return { publicKey: stored.publicKey, checkCode: await recipientCheckCode(stored.publicKey), createdAt: stored.createdAt };
   }
 
@@ -1198,6 +1205,32 @@ export class VaultService {
   async #storedRecipientKeys(): Promise<StoredRecipientKey[]> {
     const raw = await this.#kv.get<unknown>(RECIPIENT_KEYS_KEY).catch(() => null);
     return Array.isArray(raw) ? raw.filter(isStoredRecipientKey) : [];
+  }
+
+  /**
+   * Keeps the recipient key that opened the vault in both of its places: the
+   * app's storage, which may have been cleared, and the vault folder. The vault
+   * is open either way, so a failure is not one of the unlock.
+   */
+  async #keepShareKey(
+    dir: FileSystemDirectoryHandle,
+    { stored, kek }: OpenedRecipientKey,
+    vaultId: string,
+    ownerKey: OwnerPublicKey,
+  ): Promise<void> {
+    try {
+      const keys = await this.#storedRecipientKeys();
+      const others = keys.filter((k) => !sameRecipientKey(k.publicKey, stored.publicKey));
+      const isKept = keys.some((k) => k.wrappedPrivateKey.data === stored.wrappedPrivateKey.data);
+      if (!isKept) await this.#kv.set(RECIPIENT_KEYS_KEY, [...others, storedKeyOf(stored)]);
+    } catch (e) {
+      console.warn('[VaultService] Could not store the share key:', e);
+    }
+    try {
+      await saveShareKeyCopy(this.#crypto, dir, stored, kek, vaultId, ownerKey);
+    } catch (e) {
+      console.warn('[VaultService] Could not keep a copy of the share key:', e);
+    }
   }
 
   /**
@@ -1978,6 +2011,9 @@ export class VaultService {
       }
 
       if (this.#vault) await this.#copyVaultInfo(handle, this.#vault);
+      if (resolved.shareKey) {
+        await this.#keepShareKey(handle, resolved.shareKey, resolved.info.id, resolved.ownerKey);
+      }
 
       await this.#handleCloudTokenActivation(handle);
       await this.#ensureIdbEntry();
@@ -2055,9 +2091,15 @@ export class VaultService {
     }
   }
 
+  /** The copies of recipient keys in the folder of the selected vault. */
+  async #shareKeyCopies() {
+    const handle = this.vault()?.dir?.handle;
+    return handle ? readShareKeyCopies(handle) : [];
+  }
+
   /** Whether one of this device's recipient keys appears in a slot of `info`, live or revoked. */
   async #hasRecipientKeyFor(info: VaultInfo): Promise<boolean> {
-    const mine = await this.#storedRecipientKeys();
+    const mine = [...(await this.#storedRecipientKeys()), ...(await this.#shareKeyCopies())];
     return allRecipientSlots(info).some((s) => mine.some((k) => sameRecipientKey(k.publicKey, s.recipientKey)));
   }
 
@@ -2067,7 +2109,9 @@ export class VaultService {
    *
    * Only slots signed by the owner count. The owner key comes from this
    * device's pin when it has joined before; on first join from `vault.json`,
-   * which must match the fingerprint in the invite.
+   * which must match the fingerprint in the invite. When the app's storage was
+   * cleared since, both the recipient key and the owner key come from the copy
+   * in the vault folder.
    *
    * A device key whose slot was revoked gets {@link VaultAccessEndedError}, so
    * the screen can say the share ended rather than "wrong passphrase"; one that
@@ -2079,38 +2123,57 @@ export class VaultService {
     slotId?: string,
     fingerprint?: string,
   ): Promise<ResolvedVaultKey> {
-    const pinned = await this.#pinnedOwnerKey(info.id);
-    if (!pinned) {
-      if (!fingerprint) throw new VaultTamperedError('No owner key to check this vault against');
+    const copies = await this.#shareKeyCopies();
+    const kept = await this.#storedRecipientKeys();
+    const isKept = (c: StoredRecipientKey) =>
+      kept.some((k) => k.wrappedPrivateKey.data === c.wrappedPrivateKey.data);
+    const stored: StoredRecipientKey[] = [...kept, ...copies.filter((c) => !isKept(c))];
+
+    // Argon2 runs once per key, however often it is asked for.
+    const opening = new Map<string, Promise<OpenedRecipientKey | null>>();
+    const fresh = this.#freshRecipientKey;
+    const open = (key: StoredRecipientKey): Promise<OpenedRecipientKey | null> => {
+      const id = key.wrappedPrivateKey.data;
+      if (fresh?.passphrase === passphrase && fresh.stored.wrappedPrivateKey.data === id) return Promise.resolve(fresh);
+      if (!opening.has(id)) opening.set(id, openRecipientKey(this.#crypto, key, passphrase));
+      return opening.get(id)!;
+    };
+
+    let ownerKey = await this.#pinnedOwnerKey(info.id);
+    if (!ownerKey && fingerprint) {
       if ((await ownerKeyFingerprint(info.ownerKey)) !== fingerprint) {
         throw new VaultTamperedError('The vault was not created by the person who sent this invite');
       }
+      ownerKey = publicOf(info.ownerKey);
     }
-    const ownerKey = pinned ?? publicOf(info.ownerKey);
+    if (!ownerKey) {
+      const mine = copies.filter((c) => allRecipientSlots(info).some((s) => sameRecipientKey(s.recipientKey, c.publicKey)));
+      let anyOpened = false;
+      for (const copy of mine) {
+        const opened = await open(copy);
+        if (!opened) continue;
+        anyOpened = true;
+        ownerKey = await ownerKeyIn(this.#crypto, copy, opened.kek, info.id);
+        if (ownerKey) break;
+      }
+      if (mine.length && !anyOpened) throw new Error(WRONG_SHARE_PASSPHRASE);
+    }
+    if (!ownerKey) throw new VaultTamperedError('No owner key to check this vault against');
     const checked = await checkVaultInfo(info, ownerKey);
 
     const live = recipientSlots(checked).filter((s) => !slotId || s.id === slotId);
-    const stored = await this.#storedRecipientKeys();
-    const fresh = this.#freshRecipientKey;
-
     let matchedKey = false;
     for (const slot of live) {
-      let privateKey: CryptoKey | null = null;
-      if (fresh && fresh.passphrase === passphrase && sameRecipientKey(fresh.publicKey, slot.recipientKey)) {
-        privateKey = fresh.privateKey;
-      } else {
-        const key = stored.find((k) => sameRecipientKey(k.publicKey, slot.recipientKey));
-        if (!key) continue;
+      for (const key of stored.filter((k) => sameRecipientKey(k.publicKey, slot.recipientKey))) {
         matchedKey = true;
-        privateKey = await openRecipientKey(this.#crypto, key, passphrase);
+        const shareKey = await open(key);
+        const rawDek = shareKey && (await unwrapAsRecipient(this.#crypto, slot, shareKey.privateKey));
+        if (!rawDek) continue;
+        return { rawDek, role: slot.role, slot, secret: passphrase, ownerKey, info: checked, shareKey, repaired: false };
       }
-      if (!privateKey) continue;
-      const rawDek = await unwrapAsRecipient(this.#crypto, slot, privateKey);
-      if (!rawDek) continue;
-      return { rawDek, role: slot.role, slot, secret: passphrase, ownerKey, info: checked, repaired: false };
     }
 
-    if (matchedKey) throw new Error('Wrong passphrase for the share key on this device');
+    if (matchedKey) throw new Error(WRONG_SHARE_PASSPHRASE);
     const revoked = allRecipientSlots(checked).some(
       (s) => s.revokedAt && stored.some((k) => sameRecipientKey(k.publicKey, s.recipientKey)),
     );
