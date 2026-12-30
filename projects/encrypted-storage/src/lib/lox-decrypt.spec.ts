@@ -267,7 +267,18 @@ describe('lox-decrypt.mjs on vaults written by VaultService', () => {
       expect(await recovered()).toEqual({ 'a.txt': 'a', 'b.txt': 'b' });
     });
 
+    it('loses no name when the index is damaged: the copy is as new', async () => {
+      await writeFile(join(vaultDir(), 'manifest.enc'), new Uint8Array(200));
+      const { code, output } = await run();
+      expect(output).toMatch(/Using the copy manifest\.enc\.\d{4}-\d\d-\d\d/);
+      expect(code).toBe(0);
+      expect(await recovered()).toEqual({ 'a.txt': 'a', 'b.txt': 'b' });
+    });
+
     it('uses the newest copy of a damaged index, and recovers what that does not list', async () => {
+      await writeManifest({ version: 2, items: [items[0]], collections });
+      await rm(vaultDir(), { recursive: true });
+      await copyToDisk(dir, vaultDir());
       await writeFile(join(vaultDir(), 'manifest.enc'), new Uint8Array(200));
       const { code, output } = await run();
       expect(output).toMatch(/Using the copy manifest\.enc\.\d{4}-\d\d-\d\d/);

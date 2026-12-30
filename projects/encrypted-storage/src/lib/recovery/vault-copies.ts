@@ -22,6 +22,9 @@ export const VAULT_COPIES_DIR = '.lox-copies';
 /** How many days with a copy of an index are kept. */
 export const INDEX_COPIES_KEPT = 7;
 
+/** After this long, what a sync client or a write that was cut short left with the copies goes. */
+const LEFTOVER_KEPT_MS = 7 * 24 * 60 * 60 * 1000;
+
 /** The `updatedAt` of an entry made up for a document: any real entry wins a merge against it. */
 const NEVER = new Date(0).toISOString();
 
@@ -123,9 +126,30 @@ export async function saveIndexCopy(
   data: Uint8Array<ArrayBuffer>,
 ): Promise<void> {
   const copies = await dir.getDirectoryHandle(VAULT_COPIES_DIR, { create: true });
-  await writeBytes(copies, `${file}.${new Date().toISOString().slice(0, 10)}`, data);
+  const today = `${file}.${new Date().toISOString().slice(0, 10)}`;
+  const isFirstToday = !(await indexCopies(copies, file)).includes(today);
+  await writeBytes(copies, today, data);
   for (const old of (await indexCopies(copies, file)).slice(INDEX_COPIES_KEPT)) {
     await copies.removeEntry(old);
+  }
+  if (isFirstToday) await removeLeftovers(copies, file);
+}
+
+/**
+ * Removes old conflict copies and temporaries of the copies. Nothing ever reads
+ * them, and as their names are no copy's, nothing else would remove them. Only
+ * names made from those of this version: a later one may keep more here.
+ */
+async function removeLeftovers(copies: FileSystemDirectoryHandle, file: string): Promise<void> {
+  const ours = new Set([VAULT_JSON, ...(await indexCopies(copies, file))]);
+  for (const name of await namesIn(copies)) {
+    if (ours.has(name) || !/^(manifest|vault)\b/.test(name)) continue;
+    try {
+      const { lastModified } = await (await copies.getFileHandle(name, { create: false })).getFile();
+      if (Date.now() - lastModified > LEFTOVER_KEPT_MS) await copies.removeEntry(name);
+    } catch (e) {
+      console.warn(`[VaultService] Could not remove "${VAULT_COPIES_DIR}/${name}":`, e);
+    }
   }
 }
 

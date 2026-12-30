@@ -428,6 +428,10 @@ describe('VaultService', () => {
     const write = (...list: object[]) =>
       service.writeEncrypted('manifest.enc', { version: 2, items: list, collections: [] });
     const item = (id: string, updatedAt = '2026-01-01T00:00:00.000Z') => ({ id, fileName: `${id}.pdf`, updatedAt });
+    const bytesOf = async (from: InMemoryDirectoryHandle, name: string) =>
+      new Uint8Array((await (await (await from.getFileHandle(name)).getFile()).arrayBuffer()) as ArrayBuffer);
+    const todaysCopy = async () =>
+      bytesOf(await dir.getDirectoryHandle(COPIES), `manifest.enc.${new Date().toISOString().slice(0, 10)}`);
     const conflictCopies = async () => (await names(dir)).filter((n) => n.includes('.sync-conflict-'));
 
     async function addDoc(id: string, text: string): Promise<void> {
@@ -575,6 +579,120 @@ describe('VaultService', () => {
         await write(item('a'), item('b'));
         expect(ids(await read())).toEqual(['a', 'b']);
         expect(await conflictCopies()).toHaveLength(1);
+      });
+
+      it('clears out what sync clients and cut-off writes left with the copies, after a week', async () => {
+        await closedVault();
+        const copies = await dir.getDirectoryHandle(COPIES);
+        await copies.removeEntry(`manifest.enc.${new Date().toISOString().slice(0, 10)}`);
+        const left = [
+          'manifest.enc.sync-conflict-20260101-101500-ABCDEFG.2026-01-01',
+          "manifest.enc (Ann's conflicted copy).2026-01-01",
+          'manifest.enc.2026-01-01.tmp-4711-3',
+          'vault.sync-conflict-20260101-101500-ABCDEFG.json',
+        ];
+        const old = Date.now() - 8 * 24 * 60 * 60 * 1000;
+        for (const name of [...left, 'manifest.enc.2026-01-02', 'later-version.enc.2026-01-01']) {
+          copies.addFile(name, 'x');
+          const fh = await copies.getFileHandle(name);
+          const file = await fh.getFile();
+          vi.spyOn(fh, 'getFile').mockResolvedValue({ ...file, lastModified: old });
+        }
+        copies.addFile('manifest.enc.2026-12-01.tmp-4711-4', 'x');
+
+        await open();
+        await read();
+        await write(item('a'), item('b'));
+
+        expect(await names(copies)).toEqual(
+          [
+            // An older copy stays while there are fewer than seven, whatever its age.
+            'manifest.enc.2026-01-02',
+            `manifest.enc.${new Date().toISOString().slice(0, 10)}`,
+            // Recent: may be a write in progress.
+            'manifest.enc.2026-12-01.tmp-4711-4',
+            // Not from this version: left alone.
+            'later-version.enc.2026-01-01',
+            'vault.json',
+          ].sort(),
+        );
+      });
+
+      it('loses no name when damaged right after a save, however quickly saves follow', async () => {
+        await select();
+        await open();
+        for (const id of ['a', 'b', 'c']) {
+          await addDoc(id, `%PDF-1.7 ${id}`);
+          await write(...['a', 'b', 'c'].slice(0, ['a', 'b', 'c'].indexOf(id) + 1).map((i) => item(i)));
+        }
+        service.logout();
+        await select();
+        dir.addFile('manifest.enc', new Uint8Array(300));
+
+        await open();
+        expect((await read()).items.map((i) => i.fileName)).toEqual(['a.pdf', 'b.pdf', 'c.pdf']);
+        expect(service.recoveredIndex()).toEqual({ fromCopy: true, addedDocuments: 0 });
+      });
+
+      it('copies the merged index when another device added something', async () => {
+        await closedVault();
+        await open();
+        await read();
+        await write(item('a'), item('theirs'));
+        const theirs = await bytesOf(dir, 'manifest.enc');
+        await write(item('a'));
+        dir.addFile('manifest.enc', theirs);
+        await write(item('a'), item('mine'));
+
+        expect(await todaysCopy()).toEqual(await bytesOf(dir, 'manifest.enc'));
+      });
+
+      it('ends up with the newest index when saves overlap', async () => {
+        await select();
+        await open();
+        const copies = await dir.getDirectoryHandle(COPIES, { create: true });
+        const real = copies.getFileHandle.bind(copies);
+        let first = true;
+        vi.spyOn(copies, 'getFileHandle').mockImplementation(async (name, options) => {
+          // The first copy is slow: the next save is done before it.
+          if (first && name.startsWith('manifest.enc.')) {
+            first = false;
+            await new Promise((r) => setTimeout(r, 100));
+          }
+          return real(name, options);
+        });
+        const slow = write(item('a'));
+        await new Promise((r) => setTimeout(r, 30));
+        await Promise.all([slow, write(item('a'), item('b'))]);
+
+        expect(await todaysCopy()).toEqual(await bytesOf(dir, 'manifest.enc'));
+      });
+
+      it('leaves the copy alone when the save fails', async () => {
+        await closedVault();
+        await open();
+        await read();
+        const before = await todaysCopy();
+        const file = await dir.getFileHandle('manifest.enc');
+        const real = dir.getFileHandle.bind(dir);
+        vi.spyOn(dir, 'getFileHandle').mockImplementation(async (name, options) => {
+          const fh = await real(name, options);
+          if (fh === file) fh._closeError = new Error('disk full');
+          return fh;
+        });
+        await expect(write(item('a'), item('b'))).rejects.toThrow('disk full');
+        expect(await todaysCopy()).toEqual(before);
+      });
+
+      it('a copy that cannot be written does not fail the save, and the next save makes up for it', async () => {
+        await select();
+        await open();
+        const copies = await dir.getDirectoryHandle(COPIES, { create: true });
+        copies.failWrites(new Error('disk full'));
+        await write(item('a'));
+        copies.failWrites(null);
+        await write(item('a'), item('b'));
+        expect(await todaysCopy()).toEqual(await bytesOf(dir, 'manifest.enc'));
       });
 
       it('keeps one copy per day, seven at most', async () => {

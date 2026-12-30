@@ -177,7 +177,7 @@ function isDamaged(info: unknown): boolean {
 /** The document index: the one file that is copied, merged on save and rebuilt when lost. */
 const DOCUMENT_INDEX = 'manifest.enc';
 
-/** The previous index is copied at most this often; a copy costs a write. */
+/** An index that was only read is copied at most this often. One that was saved always is. */
 const INDEX_COPY_INTERVAL_MS = 10 * 60 * 1000;
 
 function sameBytes(a: Uint8Array | null, b: Uint8Array): boolean {
@@ -404,6 +404,7 @@ export class VaultService {
     this.#keySlots.set([]);
     this.#indexRead = false;
     this.#indexCopiedAt = 0;
+    this.#indexCopied = null;
     this.#indexSaved = null;
     this.recoveredIndex.set(null);
     for (const provider of this.#storage.list()) provider.signOut?.();
@@ -2898,7 +2899,10 @@ export class VaultService {
     }
     if (file === DOCUMENT_INDEX) {
       this.#indexRead = true;
-      if (!this.isReadOnly()) await this.#copyIndex(new Uint8Array(data));
+      // Not every time: what a sync client left there may be older than the copy.
+      if (!this.isReadOnly() && Date.now() - this.#indexCopiedAt >= INDEX_COPY_INTERVAL_MS) {
+        await this.#copyIndex(this.vault()!.dir!.handle, new Uint8Array(data));
+      }
     }
     return value;
   }
@@ -2907,6 +2911,11 @@ export class VaultService {
   #indexRead = false;
   /** When this session last copied the document index. */
   #indexCopiedAt = 0;
+  /** The copy as this session last wrote it. */
+  #indexCopied: Uint8Array<ArrayBuffer> | null = null;
+  /** The index to copy next, and the end of the queue that does it. */
+  #indexToCopy: { dir: FileSystemDirectoryHandle; data: Uint8Array<ArrayBuffer> } | null = null;
+  #indexCopying: Promise<void> = Promise.resolve();
   /** The document index as this session last saved it, while it is all the app's own. */
   #indexSaved: Uint8Array<ArrayBuffer> | null = null;
 
@@ -2947,15 +2956,27 @@ export class VaultService {
     return manifest;
   }
 
-  /** Keeps `data`, a sound document index, as today's copy. Best effort, and not on every save. */
-  async #copyIndex(data: Uint8Array<ArrayBuffer>): Promise<void> {
-    if (Date.now() - this.#indexCopiedAt < INDEX_COPY_INTERVAL_MS) return;
-    try {
-      await saveIndexCopy(this.vault()!.dir!.handle, DOCUMENT_INDEX, data);
-      this.#indexCopiedAt = Date.now();
-    } catch (e) {
-      console.warn('[VaultService] Could not keep a copy of manifest.enc:', e);
-    }
+  /**
+   * Keeps `data`, a sound document index, as today's copy. Best effort.
+   *
+   * One at a time and always the newest, so that when saves overlap an older
+   * index never ends up in the copy.
+   */
+  #copyIndex(dir: FileSystemDirectoryHandle, data: Uint8Array<ArrayBuffer>): Promise<void> {
+    this.#indexToCopy = { dir, data };
+    this.#indexCopying = this.#indexCopying.then(async () => {
+      const next = this.#indexToCopy;
+      this.#indexToCopy = null;
+      if (!next || sameBytes(this.#indexCopied, next.data)) return;
+      try {
+        await saveIndexCopy(next.dir, DOCUMENT_INDEX, next.data);
+        this.#indexCopied = next.data;
+        this.#indexCopiedAt = Date.now();
+      } catch (e) {
+        console.warn('[VaultService] Could not keep a copy of manifest.enc:', e);
+      }
+    });
+    return this.#indexCopying;
   }
 
   /**
@@ -2976,10 +2997,7 @@ export class VaultService {
       if (isNotFoundError(e)) return mine;
       throw e;
     }
-    if (sameBytes(this.#indexSaved, onDisk)) {
-      await this.#copyIndex(onDisk);
-      return mine;
-    }
+    if (sameBytes(this.#indexSaved, onDisk)) return mine;
     let merged: ArrayBuffer;
     try {
       merged = await new ManifestMerger(cipher, this.#ownerKey).mergeSave(DOCUMENT_INDEX, mine, onDisk.buffer);
@@ -2988,7 +3006,8 @@ export class VaultService {
       if (onDisk.byteLength) await setAside(dir, DOCUMENT_INDEX, onDisk);
       return mine;
     }
-    await this.#copyIndex(onDisk);
+    // Someone else's version: until the merged one is written, this is the only place it is.
+    await this.#copyIndex(dir, onDisk);
     return merged;
   }
 
@@ -3076,10 +3095,13 @@ export class VaultService {
       const isIndex = file === DOCUMENT_INDEX;
       const enc = isIndex ? await this.#withEntriesOnDisk(dir, cipher, mine) : mine;
       const encHandle = await dir.getFileHandle(file, { create: true });
-      await this.#writeBytesRaw(encHandle, new Uint8Array(enc));
+      const bytes = new Uint8Array(enc);
+      await this.#writeBytesRaw(encHandle, bytes);
       if (isIndex) {
         this.#indexRead = true;
-        this.#indexSaved = enc === mine ? new Uint8Array(mine) : null;
+        this.#indexSaved = enc === mine ? bytes : null;
+        // Only now that the file itself is complete: one of the two always is.
+        await this.#copyIndex(dir, bytes);
       }
       await this.#removeStaleTemps(file);
     } finally {

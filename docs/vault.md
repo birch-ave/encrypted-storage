@@ -235,11 +235,12 @@ vault, purpose and identity.
   .lox-trash/         local trash of the sync engine; never backed up
   .lox-copies/        second copies of the key files; never backed up
     vault.json                    the same as <vault>/vault.json
-    manifest.enc.<YYYY-MM-DD>     an earlier manifest.enc, one per day, seven at most
+    manifest.enc.<YYYY-MM-DD>     manifest.enc as last saved that day, seven at most
 ```
 
 The files in `.lox-copies/` are byte for byte what the vault held: a copy of the
-index still has `manifest.enc` as its identity in the AAD. See
+index still has `manifest.enc` as its identity in the AAD. The copy of the current
+day is written after every save, once `manifest.enc` itself is complete. See
 [Damaged files](#damaged-files).
 
 What `manifest.enc` and `assets.enc` contain is up to the app; to the library

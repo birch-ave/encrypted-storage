@@ -2,6 +2,14 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
+## 2.1.1 - 2026-12-30
+
+- The copy of `manifest.enc` in `.lox-copies/` is written after every save. Before, it
+  could be ten minutes old, and documents added since then came back without their
+  names when the index was damaged.
+- Conflict copies and temporary files that a sync client or a write that was cut short
+  leaves in `.lox-copies/` are removed after seven days. Before, they stayed forever.
+
 ## 2.1.0 - 2026-12-30
 
 - A vault keeps second copies of its key files in `.lox-copies/`: the current
