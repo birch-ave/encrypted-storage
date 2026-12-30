@@ -27,8 +27,9 @@ export {
 export type { QuickUnlockBackend, QuickUnlockResult } from './quick-unlock.service';
 
 export { LocalFileVault } from './local-file-vault.service';
+export type { VaultFileNotice } from './local-file-vault.service';
 export { VAULT_IO } from './vault-io';
-export type { VaultIO } from './vault-io';
+export type { VaultIO, VaultWriteOptions } from './vault-io';
 export { LOCAL_FILE_VAULT_CONFIG } from './vault-config';
 export type { LocalFileVaultConfig } from './vault-config';
 export {
@@ -38,4 +39,7 @@ export {
   IncorrectPassphraseError,
   VaultNotFoundError,
   VaultExistsError,
+  VaultDamagedError,
+  VaultSaveFailedError,
+  VaultChangedOutsideError,
 } from './errors';

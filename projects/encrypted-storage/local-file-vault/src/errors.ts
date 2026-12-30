@@ -74,3 +74,44 @@ export class VaultExistsError extends Error {
     this.name = 'VaultExistsError';
   }
 }
+
+/**
+ * Thrown on unlock when the passphrase (or the recovery phrase) is the right
+ * one but the vault file does not open with it: the file is damaged, and no
+ * earlier version of it opens either. The passphrase is not the problem, so
+ * this must never be shown as a wrong one.
+ */
+export class VaultDamagedError extends Error {
+  readonly code = 'VAULT_DAMAGED';
+  constructor() {
+    super('The vault file is damaged');
+    this.name = 'VaultDamagedError';
+  }
+}
+
+/**
+ * Thrown by {@link LocalFileVault.logout} when the last changes could not be
+ * written to the vault file. The vault stays open, with the changes in memory,
+ * so that they can still be saved; `logout({ discardUnsaved: true })` locks it
+ * without them.
+ */
+export class VaultSaveFailedError extends Error {
+  readonly code = 'VAULT_SAVE_FAILED';
+  constructor(cause: unknown) {
+    super('The last changes could not be saved to the vault file', { cause });
+    this.name = 'VaultSaveFailedError';
+  }
+}
+
+/**
+ * Thrown by a save when something else changed the vault file since this
+ * session read it, and the {@link VaultIO} cannot keep that other version
+ * (it has no `keepAside`). Nothing is written.
+ */
+export class VaultChangedOutsideError extends Error {
+  readonly code = 'VAULT_CHANGED_OUTSIDE';
+  constructor() {
+    super('The vault file was changed by something else and was not overwritten');
+    this.name = 'VaultChangedOutsideError';
+  }
+}

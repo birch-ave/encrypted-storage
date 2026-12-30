@@ -6,6 +6,9 @@ interface KV {
   value: any;
 }
 
+/** How the database is opened; replaced in tests that make opening fail. */
+export const database = { open: openDB };
+
 /**
  * Simple key-value store backed by IndexedDB.
  * Provides typed get/set/delete operations for persisting application state across sessions.
@@ -22,16 +25,26 @@ export class PersistenceService {
    * an unrelated service performed I/O — and threw outright anywhere
    * `indexedDB` is missing. Deferring keeps the cost and the failure at the
    * point where persistence is actually wanted.
+   *
+   * A database that failed to open is tried again by the next call. Kept, the
+   * rejected promise would fail every read and write until the app restarts,
+   * also once the disk has room again.
    */
   #db(): Promise<IDBPDatabase> {
-    this.#dbPromise ??= openDB('vault-db', 1, {
-      upgrade(db) {
-        if (!db.objectStoreNames.contains('kv')) {
-          const store = db.createObjectStore('kv', { keyPath: 'key' });
-          store.createIndex('key', 'key', { unique: true });
-        }
-      },
-    });
+    if (!this.#dbPromise) {
+      const opening = database.open('vault-db', 1, {
+        upgrade(db) {
+          if (!db.objectStoreNames.contains('kv')) {
+            const store = db.createObjectStore('kv', { keyPath: 'key' });
+            store.createIndex('key', 'key', { unique: true });
+          }
+        },
+      });
+      this.#dbPromise = opening;
+      opening.catch(() => {
+        if (this.#dbPromise === opening) this.#dbPromise = null;
+      });
+    }
     return this.#dbPromise;
   }
 
