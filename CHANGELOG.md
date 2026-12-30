@@ -31,6 +31,13 @@ Versions follow [Semantic Versioning](https://semver.org).
 - `fileExists` returns false only when the file is not there, and throws when it
   could not look. Before, a locked file counted as missing, and an app that then
   wrote a new one lost what was in it.
+- Deleting a vault removes the vault's own files only. Before, it removed the whole
+  folder with everything the user kept in it, other vaults included.
+  `deleteVaultByHandle` returns the paths it left alone as `keptFiles`.
+- `deleteVault`, `deleteVaultByHandle` and `removeSharedVault` reject when a file of the
+  vault could not be removed, and the vault stays listed. Before, that went unnoticed.
+- Deleting a Google Drive backup moves its folder to the Drive trash instead of
+  deleting it for good.
 - When a save fails on a phone after the old file is gone, the new content is kept.
 - `createCapacitorFs` takes an optional `AtomicReplace`. An app that ships a
   Capacitor plugin named `AtomicFile` with a `replace` method gets it by itself.

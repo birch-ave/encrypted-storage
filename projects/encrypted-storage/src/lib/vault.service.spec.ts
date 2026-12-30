@@ -56,6 +56,7 @@ const provider = {
   type: 'local',
   serialize: (h: { name: string }) => ({ name: h.name }),
   isSameVault: (a: Record<string, unknown>, b: Record<string, unknown>) => a['name'] === b['name'],
+  deleteVaultData: async () => {},
 };
 
 /** A provider that signs in — the only thing about it these tests look at. */
@@ -1241,6 +1242,18 @@ describe('VaultService', () => {
         expect(deleteByHandle).toHaveBeenCalledWith(asHandle(dir), { deleteBackups: false });
         expect(await names(dir)).toEqual([]);
         expect(await service.joinKeys()).toEqual([]);
+      });
+
+      it('a shared vault that could not be removed keeps its join key', async () => {
+        const { slotId } = await ownerWithRecipient();
+        await service.revokeInvite(slotId);
+        await relock();
+        dir.failRemoves(new Error('EBUSY'));
+
+        await expect(service.removeSharedVault(asHandle(dir))).rejects.toThrow('EBUSY');
+
+        expect(dir.hasFile('vault.json')).toBe(true);
+        expect(await service.joinKeys()).toHaveLength(1);
       });
 
       it('the revoked recipient is told the share ended', async () => {

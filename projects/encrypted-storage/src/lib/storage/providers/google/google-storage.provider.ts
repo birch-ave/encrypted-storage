@@ -135,7 +135,9 @@ export class GoogleStorageProvider implements StorageProvider {
     if (!this.#authenticated) {
       await this.authenticate();
     }
-    await this.#api.deleteFile(folderId);
+    // To the trash, where the other providers put it too: a plain delete skips it
+    // and takes everything in the folder along for good.
+    await this.#api.trashFile(folderId);
   }
 
   // ---------------------------------------------------------------------------

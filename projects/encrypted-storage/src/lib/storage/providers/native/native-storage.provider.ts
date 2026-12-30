@@ -9,6 +9,7 @@ import {
 } from '../../storage-provider';
 import { ABSOLUTE_DIRECTORY, NativeFs, isNotFound, joinPath, readAsBytes } from './native-fs';
 import { NativeDirectoryHandle } from './native-fs-handle';
+import { deleteVaultFiles } from '../../vault-deletion';
 
 /** Windows device names that can never be a directory, whatever the extension. */
 const RESERVED_NAMES = new Set([
@@ -241,11 +242,13 @@ export class NativeStorageProvider implements StorageProvider {
   async deleteVaultData(config: ProviderConfig): Promise<void> {
     const path = config['path'] as string;
     if (!path) return;
-    await this.#fs
-      .rmdir({ path, directory: this.#directoryOf(config), recursive: true })
-      .catch(() => {
-        /* already gone */
-      });
+    const directory = this.#directoryOf(config);
+    const name = path.split(PATH_SEPARATOR).pop() ?? path;
+    if ((await deleteVaultFiles(this.#handle(path, name, directory))).length) return;
+    // Not recursive: whatever turned up in the folder since then stays.
+    await this.#fs.rmdir({ path, directory, recursive: false }).catch(() => {
+      /* already gone, or open in another program: an empty folder does no harm */
+    });
   }
 
   /** Lists every directory under the root that holds a valid vault.json. */

@@ -458,12 +458,34 @@ describe('NativeStorageProvider', () => {
   it('deleteVaultData removes the vault tree', async () => {
     const provider = new NativeStorageProvider(fs);
     const handle = await provider.connect({ folderId: 'vault-del' });
-    const fh = await handle.getFileHandle('doc.bin', { create: true });
-    await (await fh.createWritable()).close();
+    await handle.getFileHandle('vault.json', { create: true });
+    await (await handle.getDirectoryHandle('docs', { create: true })).getFileHandle('d1.enc', { create: true });
 
     await provider.deleteVaultData(provider.serialize(handle));
     expect([...fs.files.keys()].some(k => k.includes('vault-del'))).toBe(false);
     expect([...fs.dirs].some(d => d.includes('vault-del'))).toBe(false);
+  });
+
+  it('deleteVaultData keeps the folder while it holds files of the user', async () => {
+    const provider = new NativeStorageProvider(fs);
+    const handle = await provider.connect({ folderId: 'vault-del' });
+    await handle.getFileHandle('vault.json', { create: true });
+    await handle.getFileHandle('Tax 2025.pdf', { create: true });
+    await fs.mkdir({ path: 'vaults/vault-del/Empty', recursive: true });
+
+    await provider.deleteVaultData(provider.serialize(handle));
+    expect([...fs.files.keys()]).toEqual(['vaults/vault-del/Tax 2025.pdf']);
+    expect(fs.dirs.has('vaults/vault-del/Empty')).toBe(true);
+  });
+
+  it('deleteVaultData removes a folder that only holds what the system put there', async () => {
+    const provider = new NativeStorageProvider(fs);
+    const handle = await provider.connect({ folderId: 'vault-del' });
+    await handle.getFileHandle('vault.json', { create: true });
+    await handle.getFileHandle('desktop.ini', { create: true });
+
+    await provider.deleteVaultData(provider.serialize(handle));
+    expect(fs.dirs.has('vaults/vault-del')).toBe(false);
   });
 
   it('serves the user-visible Documents root the app actually registers', async () => {
@@ -805,8 +827,7 @@ describe('NativeStorageProvider with a user-chosen location', () => {
   it('deletes a chosen-folder vault from its own root', async () => {
     const provider = vaultStore();
     const handle = await provider.connect({ name: 'Papers', parentPath: '/mnt/vaults' });
-    const fh = await handle.getFileHandle('doc.bin', { create: true });
-    await (await fh.createWritable()).close();
+    await handle.getFileHandle('vault.json', { create: true });
 
     await provider.deleteVaultData(provider.serialize(handle));
     expect([...fs.files.keys()].some(k => k.includes('/mnt/vaults/Papers'))).toBe(false);

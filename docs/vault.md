@@ -549,6 +549,14 @@ Random DEK, new ECDSA owner key pair, random vault `id` and `keyId`; one owner
 slot from the passphrase, signed; `metaSig` over the descriptive fields; write
 `vault.json` and an empty `docs/`; pin the owner key.
 
+### Deleting a vault
+
+Only the files in the [folder layout](#folder-layout) are removed, with their sync
+conflict copies and unfinished saves. An `<name>.enc` other than the known ones counts
+only if it starts with the header of an [encrypted file](#encrypted-files).
+`vault.json` goes last, so an interrupted deletion can be repeated. Anything else in the
+folder stays, and the folder itself is removed only when nothing is left in it.
+
 ### Changing the passphrase
 
 A new owner slot (fresh salt) wrapping the same DEK and signing key is added, and

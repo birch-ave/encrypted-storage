@@ -29,7 +29,7 @@ const SYNC_CONFLICT = /^(.*)\.sync-conflict-\d{8}-\d{6}-[A-Za-z0-9]+(\.[^.]*)?$/
  * visible in the folder for the duration, so an external sync client will try
  * to replicate it and our own directory walks will find it.
  */
-const WRITE_TEMP = /\.tmp-\d+-\d+$/;
+export const WRITE_TEMP = /\.tmp-\d+-\d+$/;
 
 /** Not dot-prefixed, and not ours. */
 const PLATFORM_JUNK = new Set(['desktop.ini', 'thumbs.db']);

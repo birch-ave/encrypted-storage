@@ -111,7 +111,9 @@ export interface StorageProvider {
   canonicalizeConfig?(config: ProviderConfig): Promise<ProviderConfig>;
 
   /**
-   * Permanently delete the vault's data at the given config.
+   * Permanently delete the vault's data at the given config. A provider whose
+   * folders the user can put other files in must leave those alone; see
+   * `deleteVaultFiles`.
    * Providers that require authentication (cloud) must request it here.
    * Best-effort: providers that cannot delete should throw a descriptive error.
    */

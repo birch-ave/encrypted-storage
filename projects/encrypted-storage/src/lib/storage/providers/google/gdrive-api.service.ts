@@ -160,6 +160,16 @@ export class GDriveApiService {
     return res.json();
   }
 
+  /** Moves a file or folder to the user's Drive trash, which keeps it for 30 days. */
+  async trashFile(fileId: string): Promise<void> {
+    await this.#fetch(`${API}/files/${fileId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ trashed: true }),
+    });
+  }
+
+  /** Deletes for good, past the trash. */
   async deleteFile(fileId: string): Promise<void> {
     await this.#fetch(`${API}/files/${fileId}`, { method: 'DELETE' });
   }

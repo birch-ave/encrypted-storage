@@ -1,6 +1,7 @@
 // The File System Access types this file relies on (permission queries).
 import '../../../filesystem-access';
 import { ConnectOptions, ProviderConfig, StorageProvider } from '../../storage-provider';
+import { deleteVaultFiles } from '../../vault-deletion';
 
 export class LocalStorageProvider implements StorageProvider {
   readonly type = 'local';
@@ -46,8 +47,6 @@ export class LocalStorageProvider implements StorageProvider {
         throw new Error('Permission denied for local folder');
       }
     }
-    for await (const [name] of handle as any) {
-      await (handle as any).removeEntry(name, { recursive: true }).catch(() => {});
-    }
+    await deleteVaultFiles(handle);
   }
 }

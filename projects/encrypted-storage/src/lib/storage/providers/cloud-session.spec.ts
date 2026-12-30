@@ -156,6 +156,19 @@ describe('cloud provider sessions', () => {
     });
   }
 
+  it('deleting a Google Drive backup moves its folder to the trash', async () => {
+    const { provider } = cases[0].build(fakeAuth());
+    await provider.connect({ folderId: 'folder-a', name: 'A', path: 'A' });
+    fetchMock.mockClear();
+
+    await provider.deleteVaultData({ folderId: 'folder-a', folderName: 'A' });
+
+    const writes = fetchMock.mock.calls.filter(([, init]) => (init?.method ?? 'GET') !== 'GET');
+    expect(writes).toHaveLength(1);
+    expect(writes[0][0]).toMatch(/\/files\/folder-a$/);
+    expect(writes[0][1]).toMatchObject({ method: 'PATCH', body: '{"trashed":true}' });
+  });
+
   describe('a request answered with 401', () => {
     /** Signed in, with an access token the local clock still calls valid. */
     async function signedIn() {

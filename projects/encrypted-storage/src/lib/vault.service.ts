@@ -25,6 +25,7 @@ import {
   VaultListing,
 } from './storage/storage-provider';
 import { StorageService } from './storage/storage.service';
+import { deleteVaultFiles } from './storage/vault-deletion';
 import { BackupService, SyncOptions } from './backup/backup.service';
 import { ManifestMerger } from './backup/manifest-merger';
 import { REJECT_ALL, VaultFileVerifier } from './backup/vault-file-verifier';
@@ -417,6 +418,10 @@ export class VaultService {
   /**
    * Permanently deletes the current vault: removes its files on disk and the
    * IDB registry entry. Calls logout() first to clear in-memory state.
+   *
+   * Other files in the vault's folder stay, and the folder with them. Rejects
+   * when a file of the vault could not be removed; the vault is then still
+   * listed, and deleting it can be tried again.
    */
   async deleteVault(): Promise<void> {
     const vault = this.vault();
@@ -431,23 +436,11 @@ export class VaultService {
     // Clear in-memory state first
     this.logout();
 
-    // Empty the vault directory, then remove the directory itself. Deletion
-    // goes through the owning provider: reaching into the OPFS root directly
-    // only ever worked on the web build and left the real directory behind on
-    // a native shell.
     if (handle) {
-      try {
-        for await (const [name] of handle as any) {
-          await handle.removeEntry(name, { recursive: true }).catch(() => {});
-        }
-      } catch { /* directory may already be gone */ }
-
-      if (providerType) {
-        try {
-          const provider = this.#storage.get(providerType);
-          await provider.deleteVaultData(provider.serialize(handle));
-        } catch { /* ignore */ }
-      }
+      await this.#deleteVaultFolder(
+        handle,
+        providerType ? this.#storage.get(providerType) : undefined,
+      );
     }
 
     // Remove IDB registry entry
@@ -463,6 +456,25 @@ export class VaultService {
   }
 
   /**
+   * Removes the vault from its folder, and the folder itself when nothing else
+   * is in it. The folder goes through the owning provider: reaching into the
+   * OPFS root directly only ever worked on the web build and left the real
+   * directory behind on a native shell. Returns the paths that were kept.
+   */
+  async #deleteVaultFolder(
+    handle: FileSystemDirectoryHandle,
+    provider: StorageProvider | undefined,
+  ): Promise<string[]> {
+    const kept = await deleteVaultFiles(handle);
+    if (!kept.length && provider) {
+      await provider.deleteVaultData(provider.serialize(handle)).catch((e) => {
+        console.warn('[VaultService] The empty vault folder was not removed:', e);
+      });
+    }
+    return kept;
+  }
+
+  /**
    * Removes a shared vault this device can no longer open — the owner ended
    * the share — from this device only: the local copy, its registry entry, the
    * owner key pinned for it, and this device's recipient keys that had a slot
@@ -473,6 +485,8 @@ export class VaultService {
    */
   async removeSharedVault(handle: FileSystemDirectoryHandle): Promise<void> {
     const info = await this.readVaultInfo(handle).catch(() => null);
+    // Before the keys: when this fails, the vault is still there and still needs them.
+    await this.deleteVaultByHandle(handle, { deleteBackups: false });
     if (info) {
       const slots = allRecipientSlots(info);
       const keys = await this.#storedRecipientKeys();
@@ -480,7 +494,6 @@ export class VaultService {
       if (kept.length !== keys.length) await this.#kv.set(RECIPIENT_KEYS_KEY, kept);
       await this.#kv.del(OWNER_KEY_PREFIX + info.id).catch(() => undefined);
     }
-    await this.deleteVaultByHandle(handle, { deleteBackups: false });
     if (this.vault()?.dir?.handle === handle) this.vault.set(null);
     this.#lockReason.set(null);
   }
@@ -501,11 +514,19 @@ export class VaultService {
    * When `deleteBackups` is true, also wipes each configured backup's data via its
    * storage provider. Backup deletion is best-effort: failures are logged but do not
    * prevent the vault itself from being removed.
+   *
+   * Files in the folder that are not part of the vault stay, and the folder with
+   * them: `keptFiles` has their paths, to tell the user. Rejects when a file of the
+   * vault could not be removed; the vault is then still listed, and deleting it can
+   * be tried again.
    */
   async deleteVaultByHandle(
     handle: FileSystemDirectoryHandle,
     opts: { deleteBackups?: boolean } = {},
-  ): Promise<{ backupFailures: { providerType: string; error: Error }[] }> {
+  ): Promise<{
+    backupFailures: { providerType: string; error: Error }[];
+    keptFiles: string[];
+  }> {
     const backupFailures: { providerType: string; error: Error }[] = [];
 
     // Drop any device-local quick-unlock PIN for this vault, while its
@@ -526,18 +547,9 @@ export class VaultService {
       }
     }
 
-    try {
-      for await (const [name] of handle as any) {
-        await handle.removeEntry(name, { recursive: true }).catch(() => {});
-      }
-    } catch { /* directory may already be gone */ }
-
     const primary = this.#storage.getPrimaryProvider();
     const config = primary.serialize(handle);
-
-    try {
-      await primary.deleteVaultData(config);
-    } catch { /* ignore */ }
+    const keptFiles = await this.#deleteVaultFolder(handle, primary);
 
     const idbVaults = (await this.#kv.get<IDBVault[]>(this.#IDB_VAULT_KEY)) || [];
     const idx = this.#findIdbVaultIndex(idbVaults, primary.type, config);
@@ -546,7 +558,7 @@ export class VaultService {
       await this.#kv.set<IDBVault[]>(this.#IDB_VAULT_KEY, idbVaults);
     }
 
-    return { backupFailures };
+    return { backupFailures, keptFiles };
   }
 
   /** Returns `true` when the vault directory is selected, vault metadata is loaded, and the master key is derived. */
