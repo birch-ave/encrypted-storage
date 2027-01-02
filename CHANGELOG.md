@@ -2,7 +2,7 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
-## 2.4.0 - unreleased
+## 2.4.0 - 2027-01-02
 
 Backup and sync, for apps that start runs by themselves:
 
