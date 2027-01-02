@@ -864,19 +864,93 @@ describe('BackupEngine in runs nobody started', () => {
     });
   });
 
-  it('a backup folder that is gone takes its counts, holds and answers with it', async () => {
+  describe('a backup that lost its index', () => {
+    const lose = async (...names: string[]) => {
+      for (const name of names) await backup.removeEntry(name);
+    };
+
+    describe.each([[['vault.json', 'manifest.enc']], [['manifest.enc']]])('with %j gone', (names) => {
+      it.each(['apply', 'keep'] as const)('still asks about deletions made here, and "%s" works', async (choice) => {
+        await inSync(30);
+        await a.delete(...range(0, 12));
+        expect((await a.sync()).heldOutgoing).toHaveLength(12);
+        await lose(...names);
+        for (let run = 0; run < 2; run++) {
+          const result = await a.sync();
+          expect(result.heldOutgoing).toHaveLength(12);
+          expect(result.pulled).toEqual([]);
+          expect(await filesIn(backup)).toHaveLength(30);
+          pass(25 * HOUR);
+        }
+        await a.sync({ outgoingDeletion: choice });
+        // The index has to be there before entries can come back in it.
+        await a.sync();
+        const left = choice === 'apply' ? 18 : 30;
+        expect(await filesIn(a.dir)).toHaveLength(left);
+        expect(await filesIn(backup)).toHaveLength(left);
+        expect((await indexOf(a.dir)).listed).toHaveLength(left);
+        expect((await indexOf(backup)).listed).toHaveLength(left);
+        expect((await a.sync()).heldOutgoing).toEqual([]);
+      });
+
+      it('still asks about one whose file is not removed here yet', async () => {
+        await inSync(30);
+        const docs = await docsOf(a.dir);
+        const files = await Promise.all(range(0, 12).map(async (id) => [id, await bytesOf(docs, `${id}.enc`)] as const));
+        await a.delete(...range(0, 12));
+        for (const [id, bytes] of files) docs.addFile(`${id}.enc`, bytes);
+        expect((await a.sync()).heldOutgoing).toHaveLength(12);
+        await lose(...names);
+        expect((await a.sync()).heldOutgoing).toHaveLength(12);
+        expect((await a.sync()).heldOutgoing).toHaveLength(12);
+      });
+
+      it('still counts the deletions of the last 24 hours', async () => {
+        await inSync(40);
+        await a.delete(...range(0, 6));
+        await a.sync();
+        await lose(...names);
+        await a.sync();
+        await a.delete(...range(6, 12));
+        expect((await a.sync()).heldOutgoing).toHaveLength(6);
+      });
+
+      it('still gets the deletions the user confirmed', async () => {
+        await inSync(30);
+        a.engine.approveDeletions(range(0, 12));
+        await a.delete(...range(0, 12));
+        await lose(...names);
+        expect((await a.sync()).heldOutgoing).toEqual([]);
+        expect(await filesIn(backup)).toHaveLength(18);
+        expect(await filesIn(a.dir)).toHaveLength(18);
+      });
+
+      it('keeps the documents here whose deletion over there was a question', async () => {
+        await inSync(30);
+        await markInBackup(...range(0, 12));
+        for (const id of range(0, 12)) await (await docsOf(backup)).removeEntry(`${id}.enc`);
+        expect((await a.sync()).held).toHaveLength(12);
+        await lose(...names);
+        // Nothing says any more that they were deleted, so there is nothing to ask.
+        expect((await a.sync()).held).toEqual([]);
+        expect(await filesIn(a.dir)).toHaveLength(30);
+        expect(await filesIn(backup)).toHaveLength(30);
+      });
+    });
+  });
+
+  it('an emptied backup folder is filled again, and keeps the count', async () => {
     await inSync(40);
     await a.delete(...range(0, 6));
     await a.sync();
     await a.delete(...range(6, 12));
     expect((await a.sync()).heldOutgoing).toHaveLength(6);
-    a.engine.approveDeletions(['d30']);
-    a.manifest.bringBack = [{ id: 'd31', deletedAt: 'x' }];
     backup = new InMemoryDirectoryHandle('backup');
-    expect((await a.sync()).heldOutgoing).toEqual([]);
-    for (const key of ['recentDeletions', 'approvedDeletions', 'heldDeletions', 'bringBack']) {
-      expect(a.manifest).not.toHaveProperty(key);
-    }
+    // There is no file left to ask about.
+    const result = await a.sync();
+    expect(result).toMatchObject({ held: [], heldOutgoing: [], errors: [], pulled: [] });
+    expect(await filesIn(backup)).toHaveLength(28);
+    expect(a.manifest.recentDeletions).toEqual([{ at: now, count: 6, side: 'outgoing' }]);
   });
 
   it('an answer about deletions made here does not cover those that came after the question', async () => {

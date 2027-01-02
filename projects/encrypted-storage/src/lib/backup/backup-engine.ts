@@ -562,20 +562,14 @@ export class BackupEngine {
     const known = VAULT_DESCRIPTOR in this.manifest.files;
     if (known && primaryMap.has(VAULT_DESCRIPTOR) && !backupMap.has(VAULT_DESCRIPTOR)) {
       console.warn('[BackupEngine] Backup no longer holds the vault — starting over with a clean push.');
-      const index = backupMap.has(DOCUMENT_INDEX);
       // A document that is only missing here may have been deleted here, and its
       // entry is what tells. It can cost the vault nothing: there is no file to lose.
       const missingHere = ([path]: [string, unknown]) =>
-        index && !!this.merger?.deletedDocuments && DOCUMENT.test(path) && backupMap.has(path) && !primaryMap.has(path);
+        !!this.merger?.deletedDocuments && DOCUMENT.test(path) && backupMap.has(path) && !primaryMap.has(path);
       this.manifest.files = Object.fromEntries(Object.entries(this.manifest.files).filter(missingHere));
-      // These speak of the folder that is gone. When its index is still there it is
-      // not: then taking away vault.json must not take a question back with it.
-      if (!index) {
-        delete this.manifest.recentDeletions;
-        delete this.manifest.approvedDeletions;
-        delete this.manifest.heldDeletions;
-        delete this.manifest.bringBack;
-      }
+      // Questions, answers and counts stay, also when the index is gone as well:
+      // whoever can delete files in the backup could otherwise take a question
+      // back. Only connecting the destination anew starts without them.
     }
   }
 
@@ -625,7 +619,9 @@ export class BackupEngine {
     const leavesList = (path: string, side: DeletionSide) => {
       const id = deletionId(path);
       const [from, to] = side === 'incoming' ? [theirs, mine] : [mine, theirs];
-      if (side === 'outgoing' && !to) return false;
+      // Without an index in the backup nothing leaves its list. What the user was
+      // asked about stays a question all the same.
+      if (side === 'outgoing' && !to) return !!from?.has(id) && !!this.manifest.heldDeletions?.outgoing?.includes(id);
       return !!from?.has(id) && !to?.has(id) && !!this.#deleted?.has(id);
     };
     const candidates = (side: DeletionSide): string[] => {

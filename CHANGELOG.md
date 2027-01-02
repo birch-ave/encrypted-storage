@@ -27,7 +27,8 @@ Backup and sync, for apps that start runs by themselves:
   while its file is still there.
 - Both indexes are looked at again right before they are merged or uploaded, so documents
   deleted during a long run are asked about as well.
-- When the backup loses only its `vault.json`, open questions about deletions stay.
+- When the backup loses its `vault.json`, its index or both, questions about deletions made
+  in the vault and the 24-hour count stay. Connecting the destination anew clears them.
 - `runBackup` during another run waits and then runs. Before, it returned the run in
   progress and dropped its own options.
 - The first run after a lock and an unlock waits for one of the same vault that is still
