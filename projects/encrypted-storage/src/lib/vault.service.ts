@@ -2975,16 +2975,23 @@ export class VaultService {
     const session = this.#session;
     return this.#runs.run(runKey(providerType, opts), async () => {
       const keyId = this.#vault?.keyId;
-      await this.#runBackupOnce(session, providerType, opts);
+      // An answer is not given twice: the second run may hold what nobody was asked about.
+      const answered = new Set<string>();
+      await this.#runBackupOnce(session, providerType, opts, answered);
       if (session !== this.#session) return;
       if (keyId && this.#vault && this.#vault.keyId !== keyId) {
-        await this.#runBackupOnce(session, providerType, opts);
+        await this.#runBackupOnce(session, providerType, opts, answered);
       }
     });
   }
 
-  async #runBackupOnce(session: number, providerType?: string, opts?: SyncRunOptions): Promise<void> {
-    const pulled = await this.#backup.runBackup(providerType, opts);
+  async #runBackupOnce(
+    session: number,
+    providerType: string | undefined,
+    opts: SyncRunOptions,
+    answered: Set<string>,
+  ): Promise<void> {
+    const pulled = await this.#backup.runBackup(providerType, opts, answered);
     // A run that finishes after logout must not rebuild the vault it was cleared
     // of, nor read into the one that is open now.
     if (session !== this.#session) return;

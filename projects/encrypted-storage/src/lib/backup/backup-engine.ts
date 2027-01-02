@@ -258,6 +258,8 @@ export class BackupEngine {
   #deletedThere: ReadonlySet<string> = new Set();
   /** How many files the vault had when this run started. */
   #vaultFiles = 0;
+  /** Deletions confirmed just now, that no complete run has looked for yet. */
+  readonly #justApproved = new Set<string>();
   /** Set when this run may not bring the index up to date after all. */
   #indexHeld = false;
   /** Deletions this run found, left for its end. */
@@ -425,6 +427,7 @@ export class BackupEngine {
    * the manifest to store now.
    */
   approveDeletions(documentIds: readonly string[]): BackupManifest {
+    for (const id of documentIds) this.#justApproved.add(id);
     for (const manifest of [this.manifest, this.#before]) {
       if (manifest) addApproved(manifest, documentIds);
     }
@@ -549,10 +552,15 @@ export class BackupEngine {
     const known = VAULT_DESCRIPTOR in this.manifest.files;
     if (known && primaryMap.has(VAULT_DESCRIPTOR) && !backupMap.has(VAULT_DESCRIPTOR)) {
       console.warn('[BackupEngine] Backup no longer holds the vault — starting over with a clean push.');
-      this.manifest.files = {};
+      const index = backupMap.has(DOCUMENT_INDEX);
+      // A document that is only missing here may have been deleted here, and its
+      // entry is what tells. It can cost the vault nothing: there is no file to lose.
+      const missingHere = ([path]: [string, unknown]) =>
+        index && !!this.merger?.deletedDocuments && DOCUMENT.test(path) && backupMap.has(path) && !primaryMap.has(path);
+      this.manifest.files = Object.fromEntries(Object.entries(this.manifest.files).filter(missingHere));
       // These speak of the folder that is gone. When its index is still there it is
       // not: then taking away vault.json must not take a question back with it.
-      if (!backupMap.has(DOCUMENT_INDEX)) {
+      if (!index) {
         delete this.manifest.recentDeletions;
         delete this.manifest.approvedDeletions;
         delete this.manifest.heldDeletions;
@@ -600,9 +608,13 @@ export class BackupEngine {
     // Marked as deleted in the backup's index while it is still listed here: once
     // the index is merged the document is off the list, whether its file has gone
     // from the backup yet or not, and whether this device ever synced it or not.
-    const leavesList = (path: string) => {
+    // The same the other way round: an app marks documents first and removes their
+    // files after.
+    const leavesList = (path: string, side: DeletionSide) => {
       const id = deletionId(path);
-      return !!theirs?.has(id) && !mine?.has(id) && !!this.#deleted?.has(id);
+      const [from, to] = side === 'incoming' ? [theirs, mine] : [mine, theirs];
+      if (side === 'outgoing' && !to) return false;
+      return !!from?.has(id) && !to?.has(id) && !!this.#deleted?.has(id);
     };
     const candidates = (side: DeletionSide): string[] => {
       if (side === 'incoming' ? this.protectPrimary : this.protectPrimary || this.protectBackup) return [];
@@ -613,7 +625,7 @@ export class BackupEngine {
           here.has(p) &&
           !approved.has(deletionId(p)) &&
           this.#wasDeleted(p) &&
-          ((!!this.manifest.files[p] && !there.has(p)) || (side === 'incoming' && leavesList(p))),
+          ((!!this.manifest.files[p] && !there.has(p)) || leavesList(p, side)),
       );
     };
 
@@ -680,6 +692,8 @@ export class BackupEngine {
     const leaving: string[] = [];
     for (const id of (await this.#marksIn(after))?.keys() ?? []) {
       if (marked.has(id) || approved.has(id)) continue;
+      // Off a reader's list for good, but its file was kept, and nothing is carried over.
+      if (this.#kept.has(id) || this.#bringingBack.has(id)) continue;
       if ((await this.#snapshot(this.primaryDir, pathOfDeletion(id)))?.size) leaving.push(id);
     }
     if (!leaving.length) return;
@@ -689,8 +703,7 @@ export class BackupEngine {
       .map((d) => deletionId(d.path))
       .filter((id) => !approved.has(id) && !leaving.includes(id));
     const recentCount = this.#recentCount('incoming');
-    const unseen = leaving.some((id) => !this.#deletedThere.has(id));
-    if (unseen && isMassDeletion(leaving.length + others.length + recentCount, this.#vaultFiles + recentCount)) {
+    if (isMassDeletion(leaving.length + others.length + recentCount, this.#vaultFiles + recentCount)) {
       throw new MassDeletionInIndexError([...leaving, ...others]);
     }
     // Counted now, so not again when their files go.
@@ -915,6 +928,11 @@ export class BackupEngine {
     // An index that cannot be read proves nothing.
     if (this.#deleted && !marked) return;
 
+    // Saved again since the index step, or since the listing that step went by: the
+    // backup does not know of every deletion yet, and its index goes first.
+    const indexIsThere =
+      !this.#deleted || (!!index && this.#isUnchanged(index, this.manifest.files[DOCUMENT_INDEX], 'primary'));
+
     const carried = new Set<string>();
     const counts: Record<DeletionSide, number> = { incoming: 0, outgoing: 0 };
     for (const { path, side } of this.#deletions) {
@@ -923,14 +941,19 @@ export class BackupEngine {
       if (marked && !marked.has(id)) continue;
       try {
         if (side === 'outgoing') {
+          if (!indexIsThere) continue;
           // Back in the vault by now.
           if (await this.#snapshot(this.primaryDir, path)) continue;
           await this.#deleteFile(this.backupDir, path);
           result.pushed.push(path);
         } else {
-          await this.#trashFromPrimary(path, primaryMap.get(path)!);
-          result.pulled.push(path);
-          result.trashed.push(path);
+          const here = await this.#snapshot(this.primaryDir, path);
+          // Otherwise the user deleted it here as well, during this run.
+          if (here) {
+            await this.#trashFromPrimary(path, here);
+            result.pulled.push(path);
+            result.trashed.push(path);
+          }
         }
       } catch (e) {
         console.error(`[BackupEngine] Error deleting "${path}":`, e);
@@ -945,14 +968,16 @@ export class BackupEngine {
     this.#noteRecent('incoming', counts.incoming);
     this.#noteRecent('outgoing', counts.outgoing);
 
-    // Done, or no longer needed. One confirmed during this run may not be in the
-    // index yet, so it is left for the next.
+    // Done, or no longer needed. One that is not in the index yet may be about to
+    // be: the app confirms first and saves after. So it is left for one more run.
     this.#dropApproved((id) => {
       if (carried.has(id)) return true;
       if (!approvedBefore.has(id)) return false;
       const path = pathOfDeletion(id);
       const gone = !primaryMap.has(path) && !backupMap.has(path) && !result.pushed.includes(path);
-      return gone || (!!marked && !marked.has(id));
+      if (gone) return true;
+      const justApproved = this.#justApproved.delete(id);
+      return !!marked && !marked.has(id) && !justApproved;
     });
   }
 
@@ -983,9 +1008,13 @@ export class BackupEngine {
       DOCUMENT.test(p) && !!this.manifest.files[p] && primaryMap.has(p) !== backupMap.has(p);
     const changed =
       !this.protectPrimary && !!backup && !this.#isUnchanged(backup, this.manifest.files[DOCUMENT_INDEX], 'backup');
-    const theirsNeeded = changed || paths.some(oneSided);
-
     const mine = await this.#deletionsIn(primary);
+    const changedHere =
+      !this.protectPrimary && !this.protectBackup &&
+      !!primary && !this.#isUnchanged(primary, this.manifest.files[DOCUMENT_INDEX], 'primary');
+    const markedOnly = (p: string) => !!mine?.has(deletionId(p)) && primaryMap.has(p) && backupMap.has(p);
+    const theirsNeeded = changed || paths.some(oneSided) || (changedHere && paths.some(markedOnly));
+
     // A download that fails ends the run, as a listing that fails does: a
     // deletion would read as a loss, and the file would be put back.
     const theirs = theirsNeeded && backup ? await this.#marksIn(await backup.getData()) : null;

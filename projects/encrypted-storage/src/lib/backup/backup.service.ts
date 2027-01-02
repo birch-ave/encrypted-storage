@@ -191,6 +191,8 @@ export class BackupService {
   #closing = new AbortController();
   /** One at a time: whoever reads a stored manifest in order to write it back. */
   #manifestWrites = new VaultWriteLock();
+  /** Deletions confirmed while there were no engines to tell yet. */
+  #approvedEarly: string[] = [];
   /** While the engines of the open vault are built again. A run that starts then waits. */
   #settingUp: Promise<void> | null = null;
   /** Every destination of the open vault, also one without an engine. */
@@ -388,10 +390,13 @@ export class BackupService {
     sync: SyncOptions,
     authRequired: string[],
   ): Promise<void> {
+    // Confirmed after the unlock, before this call. stop() forgets them.
+    const approvedEarly = this.#approvedEarly;
     // The same vault again, as after a key change: calls that wait for a run stay.
     if (this.#vaultId === vaultId) this.#reset();
     else this.stop();
 
+    this.#approvedEarly = approvedEarly;
     this.#vaultId = vaultId;
     this.#sync = sync;
     this.#destinations = new Set([...backups.map(b => b.providerType), ...authRequired]);
@@ -424,6 +429,9 @@ export class BackupService {
       entries.push(await this.#authRequiredEntry(primaryDir, providerType));
     }
     this.#entries.set(entries);
+    const early = this.#approvedEarly;
+    this.#approvedEarly = [];
+    await this.#approve(early);
 
     this.#listenOnlineOffline();
 
@@ -560,8 +568,16 @@ export class BackupService {
    * One run at a time. A call made while another is going waits for it and then
    * does its own; calls that wait and ask for the same share one run. One that
    * still waits when the vault is locked resolves without running.
+   *
+   * `answered` collects the destinations that took in the answer `opts` carries.
+   * A caller that repeats a run passes the same set: an answer counts once, and
+   * what was held since is a new question.
    */
-  async runBackup(providerType?: string, opts: SyncRunOptions = {}): Promise<boolean> {
+  async runBackup(
+    providerType?: string,
+    opts: SyncRunOptions = {},
+    answered: Set<string> = new Set(),
+  ): Promise<boolean> {
     const runs = this.#runs;
     return runs.run(runKey(providerType, opts), async () => {
       let changedLocally = false;
@@ -569,7 +585,7 @@ export class BackupService {
         await this.#settingUp;
         if (runs !== this.#runs) return changedLocally;
         const generation = this.#generation;
-        const run = this.#runEngines(e => !providerType || e.providerType === providerType, opts);
+        const run = this.#runEngines(e => !providerType || e.providerType === providerType, opts, answered);
         this.#inFlight = run;
         try {
           if (await run) changedLocally = true;
@@ -616,6 +632,12 @@ export class BackupService {
    * mirror, which never asks.
    */
   async approveDeletions(documentIds: readonly string[]): Promise<void> {
+    // The engines get them once they are there. What is stored has them at once.
+    if (!this.#vaultId || this.#settingUp) this.#approvedEarly.push(...documentIds);
+    await this.#approve(documentIds);
+  }
+
+  async #approve(documentIds: readonly string[]): Promise<void> {
     if (!this.#vaultId || this.#sync.readOnly || !documentIds.length) return;
     const entries = this.#entries();
     const vaultId = this.#vaultId;
@@ -653,7 +675,11 @@ export class BackupService {
    * whether any engine wrote into the vault. Only ever entered through
    * `runBackup`, which keeps it to one at a time.
    */
-  async #runEngines(filter: (entry: EngineEntry) => boolean, opts: SyncRunOptions): Promise<boolean> {
+  async #runEngines(
+    filter: (entry: EngineEntry) => boolean,
+    opts: SyncRunOptions,
+    answered: Set<string>,
+  ): Promise<boolean> {
     if (opts.signal?.aborted || !this.#entries().some(filter)) return false;
 
     // Captured up front: a logout mid-run moves both on, and this run's
@@ -688,7 +714,7 @@ export class BackupService {
         if (!current()) break;
         // Removed or replaced while it waited its turn.
         if (!entry.engine || entry.link?.retired) continue;
-        const outcome = await this.#runEngine(entry, current, opts);
+        const outcome = await this.#runEngine(entry, current, opts, answered);
         if (outcome.changedLocally) changedLocally = true;
         if (outcome.uploadedIndex) uploadedIndex = true;
       }
@@ -701,8 +727,10 @@ export class BackupService {
     } finally {
       if (current()) this.#syncing = false;
     }
+    // Also when the engines were built again meanwhile: the run that follows finds
+    // the file uploaded and would not report it.
+    if (uploadedIndex && this.#vaultId === vaultId) this.#indexUploads.update(n => n + 1);
     if (!current()) return changedLocally;
-    if (uploadedIndex) this.#indexUploads.update(n => n + 1);
 
     // Re-probe both sides. A local-only pass would keep the *previous* remote
     // count (see `#runCheck`) — which is exactly the drift this run just
@@ -723,6 +751,7 @@ export class BackupService {
     entry: EngineEntry,
     current: () => boolean,
     opts: SyncRunOptions,
+    answered: Set<string>,
   ): Promise<{ changedLocally: boolean; uploadedIndex: boolean }> {
     const outcome = { changedLocally: false, uploadedIndex: false };
     const { providerType, engine } = entry;
@@ -730,6 +759,7 @@ export class BackupService {
     const mine = () => current() && !link.retired;
     // Stopped by the caller, or by this service when it lets go of the engine.
     const abort = new AbortController();
+    const answer = answered.has(providerType) ? { massDeletion: undefined, outgoingDeletion: undefined } : {};
     const signals = [opts.signal, link.abort.signal].filter(s => !!s);
     const onAbort = () => abort.abort();
     for (const signal of signals) {
@@ -746,7 +776,7 @@ export class BackupService {
         if (progress.done < progress.total && now - lastPublished < PROGRESS_THROTTLE_MS) return;
         lastPublished = now;
         if (mine()) this.#updateEntry(providerType, { progress });
-      }, { ...opts, signal: abort.signal });
+      }, { ...opts, ...answer, signal: abort.signal });
 
       outcome.changedLocally = result.pulled.length > 0 || result.merged.length > 0;
       outcome.uploadedIndex = [...result.pushed, ...result.merged].some(p => SHARED_FILES.includes(p));
@@ -765,6 +795,7 @@ export class BackupService {
       console.error(`[BackupService] Backup engine error for "${providerType}":`, e);
       this.#updateEntry(providerType, { status: this.#failed(providerType), progress: null });
     } finally {
+      if (engine.deletionsCounted) answered.add(providerType);
       for (const signal of signals) signal.removeEventListener('abort', onAbort);
     }
     return outcome;

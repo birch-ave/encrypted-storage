@@ -186,6 +186,32 @@ describe('VaultService backup runs', () => {
     expect(options.map((o) => o?.massDeletion)).toEqual([undefined, undefined, 'keep']);
   });
 
+  it('an answer is not given twice when its own run brings in a new key', async () => {
+    await open('v');
+    await add('d0');
+    const { slotId } = await service.createInvite({ key: (await newTestRecipient()).publicKey }, { role: 'reader' });
+    await service.runBackup();
+    const before = await dir.readFile('vault.json');
+    const keyId = service.vaultInfo!.keyId;
+    await service.revokeInvite(slotId);
+    await service.runBackup();
+    // As if the access had been withdrawn on another device.
+    service.logout();
+    dir.addFile('vault.json', before);
+    await dir.removeEntry('.lox-copies');
+    await open('v');
+    expect(service.vaultInfo!.keyId).toBe(keyId);
+
+    const { release, working, options } = holdNextRun();
+    const first = service.runBackup('fake', { massDeletion: 'keep' });
+    await working;
+    release();
+    await first;
+
+    expect(service.vaultInfo!.keyId).not.toBe(keyId);
+    expect(options.map((o) => o?.massDeletion)).toEqual(['keep', undefined]);
+  });
+
   it('nothing asked for in one vault reaches the next one', async () => {
     await open('b');
     await add(...range(0, 30));

@@ -181,7 +181,11 @@ describe('BackupEngine in runs nobody started', () => {
   /** Another device marks these in the backup's index and leaves their files where they are. */
   async function markInBackup(...ids: string[]): Promise<void> {
     const at = new Date().toISOString();
-    const items = (await itemsOf(backup)).map((i) => (ids.includes(i.id) ? { ...i, updatedAt: at, deletedAt: at } : i));
+    await changeInBackup(ids, { updatedAt: at, deletedAt: at });
+  }
+
+  async function changeInBackup(ids: string[], change: Partial<Item>): Promise<void> {
+    const items = (await itemsOf(backup)).map((i) => (ids.includes(i.id) ? { ...i, ...change } : i));
     const sealed = await cipher.sealJson('manifest', 'manifest.enc', { version: 2, items, collections: [] });
     const writable = await (await backup.getFileHandle('manifest.enc')).createWritable();
     await writable.write(new Uint8Array(sealed));
@@ -278,6 +282,22 @@ describe('BackupEngine in runs nobody started', () => {
       // The documents and the index.
       expect(result.exceeded?.files).toBe(13);
       expect((await a.sync()).heldOutgoing).toHaveLength(12);
+    });
+
+    it('stops a reader from downloading and a mirror from uploading', async () => {
+      await inSync(3);
+      await b.add('x', 'y');
+      await b.sync();
+      a.readOnly = true;
+      const read = await a.sync({ limit: { files: 0, bytes: 0 } });
+      expect(read.exceeded?.files).toBe(3);
+      expect(read.exceeded!.bytes).toBeGreaterThan(0);
+      expect(await filesIn(a.dir)).toHaveLength(3);
+      b.mirror = true;
+      await b.add('z');
+      const mirrored = await b.sync({ limit: { files: 0, bytes: 0 } });
+      expect(mirrored.exceeded?.files).toBe(2);
+      expect(await filesIn(backup)).not.toContain('z');
     });
 
     it('does not count what a reader or a mirror never copies', async () => {
@@ -585,6 +605,90 @@ describe('BackupEngine in runs nobody started', () => {
     });
   });
 
+  it.each(['apply', 'keep'] as const)('documents marked here whose files are not removed yet are held, then "%s"', async (choice) => {
+    await inSync(30);
+    const docs = await docsOf(a.dir);
+    const remove = vi.spyOn(docs, 'removeEntry').mockResolvedValue(undefined as never);
+    await a.delete(...range(0, 12));
+    remove.mockRestore();
+    expect(await filesIn(a.dir)).toHaveLength(30);
+
+    expect((await a.sync()).heldOutgoing).toHaveLength(12);
+    expect((await indexOf(backup)).deleted).toEqual([]);
+    await a.sync({ outgoingDeletion: choice });
+    expect((await indexOf(backup)).deleted).toHaveLength(choice === 'apply' ? 12 : 0);
+    expect((await a.sync()).heldOutgoing).toEqual([]);
+  });
+
+  it('a file is not deleted in the backup when the listing missed the index that marks it', async () => {
+    await inSync(5);
+    const file = await a.dir.getFileHandle('manifest.enc');
+    const old = await file.getFile();
+    await a.delete('d0');
+    // The listing had read the size and time of the index before the app saved it,
+    // and came to the documents after. The look before the listing takes two reads.
+    const getFile = file.getFile.bind(file);
+    let calls = 0;
+    const spy = vi.spyOn(file, 'getFile').mockImplementation(async () => {
+      const live = await getFile();
+      if (++calls !== 3) return live;
+      return { ...live, size: old.size, lastModified: old.lastModified, arrayBuffer: () => live.arrayBuffer() };
+    });
+    await a.sync();
+    // The index did not go, so neither does the file.
+    expect((await indexOf(backup)).listed).toContain('d0');
+    expect(await filesIn(backup)).toHaveLength(5);
+    spy.mockRestore();
+    await a.sync();
+    expect(await filesIn(backup)).toHaveLength(4);
+    expect((await indexOf(backup)).deleted).toEqual(['d0']);
+  });
+
+  it('a document deleted elsewhere and then here during the run is no error', async () => {
+    await inSync(5);
+    await b.delete('d0');
+    await b.add('x');
+    await b.sync();
+    duringUploadOf('docs/x.enc', () => a.delete('d0'));
+    const result = await a.sync();
+    expect(result.errors).toEqual([]);
+    expect(result.trashed).toEqual([]);
+    expect(a.manifest.files).not.toHaveProperty('docs/d0.enc');
+  });
+
+  it('deletions confirmed right before a run, and saved after it, are not asked about', async () => {
+    await inSync(30);
+    const engine = new BackupEngine(
+      asHandle(a.dir), asHandle(backup), a.manifest, false, false,
+      new ManifestMerger(cipher, ownerKey), new VaultFileVerifier(cipher, ownerKey),
+    );
+    engine.approveDeletions(range(0, 12));
+    await engine.sync();
+    await a.delete(...range(0, 12));
+    expect((await engine.sync()).heldOutgoing).toEqual([]);
+    expect(await filesIn(backup)).toHaveLength(18);
+  });
+
+  it('a document to bring back is given up when its file is gone from both sides', async () => {
+    await inSync(30);
+    await a.delete(...range(0, 12));
+    await a.sync();
+    (await docsOf(backup)).addFile('d3.enc', 'damaged');
+    expect((await a.sync({ outgoingDeletion: 'keep' })).heldOutgoing).toEqual(['docs/d3.enc']);
+    await (await docsOf(backup)).removeEntry('d3.enc');
+    expect((await a.sync()).heldOutgoing).toEqual([]);
+    expect(a.manifest.bringBack).toBeUndefined();
+  });
+
+  it('a deletion waits when the backup holds an index under another key', async () => {
+    await inSync(5);
+    await a.delete('d0');
+    const other = await VaultCipher.create(crypto.getRandomValues(new Uint8Array(32)), VAULT_ID);
+    backup.addFile('manifest.enc', new Uint8Array(await other.sealJson('manifest', 'manifest.enc', { version: 2, items: [], collections: [] })));
+    expect((await a.sync()).rejected).toEqual(['manifest.enc']);
+    expect(await filesIn(backup)).toHaveLength(5);
+  });
+
   it('a document deleted here whose file changed in the backup counts as deleted', async () => {
     await inSync(30);
     await a.delete(...range(0, 10));
@@ -665,6 +769,83 @@ describe('BackupEngine in runs nobody started', () => {
       expect(await filesIn(backup)).toHaveLength(18);
       expect((await a.sync()).held).toHaveLength(12);
     });
+
+    it('only once the run is going, for documents it had looked at before: they are asked about', async () => {
+      await inSync(30);
+      const ids = range(0, 12);
+      // Deleted once, and brought back later than that.
+      await changeInBackup(ids, { restoredAt: '2027-01-02T10:00:00.000Z', updatedAt: '2027-01-02T10:00:00.000Z' });
+      await a.sync();
+      await changeInBackup(ids, { deletedAt: '2027-01-02T09:00:00.000Z', restoredAt: undefined });
+      await a.add('x');
+      duringUploadOf('docs/x.enc', () => markInBackup(...ids));
+
+      expect((await a.sync()).held).toHaveLength(12);
+      expect((await indexOf(a.dir)).deleted).toEqual([]);
+    });
+
+    it('a deletion made here waits while the index is held', async () => {
+      await inSync(30);
+      await b.add('y');
+      await b.sync();
+      await a.delete('d20');
+      duringUploadOf('docs/y.enc', () => markInBackup(...range(0, 12)));
+      expect((await a.sync()).held).toHaveLength(12);
+      expect(await filesIn(backup)).toContain('d20');
+      await a.sync({ massDeletion: 'apply' });
+      expect(await filesIn(backup)).not.toContain('d20');
+    });
+
+    it('a deletion both indexes know of waits as well while the index is held', async () => {
+      await inSync(30);
+      await markInBackup('d20');
+      await a.sync();
+      await (await docsOf(backup)).removeEntry('d20.enc');
+      await b.add('y');
+      await b.sync();
+      duringUploadOf('docs/y.enc', () => markInBackup(...range(0, 12)));
+      const result = await a.sync();
+      expect(result.held).toHaveLength(12);
+      expect(result.trashed).toEqual([]);
+      expect(await filesIn(a.dir)).toContain('d20');
+    });
+
+    it('"keep" for a reader carries nothing over, so nothing counts', async () => {
+      await inSync(30);
+      a.readOnly = true;
+      await b.delete(...range(0, 12));
+      await b.sync({});
+      await b.sync({ outgoingDeletion: 'apply' });
+      expect((await a.sync()).held).toHaveLength(12);
+      await a.sync({ massDeletion: 'keep' });
+      expect(a.manifest.recentDeletions).toBeUndefined();
+      expect(a.manifest.approvedDeletions).toBeUndefined();
+      await b.delete('d20');
+      await b.sync();
+      const result = await a.sync();
+      expect(result.held).toEqual([]);
+      expect(result.trashed).toEqual(['docs/d20.enc']);
+      expect(await filesIn(a.dir)).toHaveLength(29);
+    });
+
+    it.each(['apply', 'keep'] as const)(
+      'deletions made here stay a question as well when vault.json vanishes, and "%s" still works',
+      async (choice) => {
+        await inSync(30);
+        await a.delete(...range(0, 12));
+        expect((await a.sync()).heldOutgoing).toHaveLength(12);
+        await backup.removeEntry('vault.json');
+        const result = await a.sync();
+        expect(result.heldOutgoing).toHaveLength(12);
+        expect(result.pulled).toEqual([]);
+        expect((await indexOf(backup)).deleted).toEqual([]);
+        await a.sync({ outgoingDeletion: choice });
+        const left = choice === 'apply' ? 18 : 30;
+        expect(await filesIn(a.dir)).toHaveLength(left);
+        expect(await filesIn(backup)).toHaveLength(left);
+        expect((await indexOf(backup)).listed).toHaveLength(left);
+      },
+    );
 
     it('stays a question when vault.json vanishes from the backup', async () => {
       await inSync(30);

@@ -1372,17 +1372,87 @@ describe('BackupService', () => {
         expect(spy.mock.calls.map(([, o]) => o?.massDeletion)).toEqual([undefined, undefined, 'keep']);
       });
 
-      it('an answer that was cut short by a new key is given again on the new engines', async () => {
+      it.each([
+        ['is given again on the new engines when it was cut short before it counted', false, 'keep'],
+        ['is not given twice once it counted', true, undefined],
+      ])('an answer %s', async (_, counted, second) => {
         await start();
-        const { release, spy } = slowRun();
+        let release!: () => void;
+        const gate = new Promise<void>(resolve => (release = resolve));
+        const spy = answer(() => ({}));
+        spy.mockImplementationOnce(async function (this: BackupEngine) {
+          await gate;
+          this.deletionsCounted = counted;
+          return { ...empty(), aborted: true };
+        });
         const answered = service.resolveHeldDeletions('fake', 'keep');
         await flush();
         const again = start();
         release();
         await Promise.all([again, answered]);
-        expect(spy.mock.calls.map(([, o]) => o?.massDeletion)).toEqual(['keep', 'keep']);
+        expect(spy.mock.calls.map(([, o]) => o?.massDeletion)).toEqual(['keep', second]);
         expect(spy.mock.calls[1][1]!.signal!.aborted).toBe(false);
         expect(service.providerStates()[0].status).toBe('idle');
+      });
+
+      it('an index uploaded before the engines were built again is still reported', async () => {
+        await start();
+        let release!: () => void;
+        const gate = new Promise<void>(resolve => (release = resolve));
+        const spy = answer(() => ({}));
+        spy.mockImplementationOnce(async () => (await gate, { ...empty(), pushed: ['vault.json'], aborted: true }));
+        const before = service.indexUploads();
+        const run = service.runBackup();
+        await flush();
+        const again = start();
+        release();
+        await Promise.all([again, run]);
+        expect(service.indexUploads()).toBe(before + 1);
+      });
+
+      it.each(['before the engines are set up', 'while they are'])('deletions confirmed %s reach them', async when => {
+        await start();
+        await service.runBackup();
+        service.stop();
+        const provider = storage.get('fake');
+        const restore = provider.restore.bind(provider);
+        let release!: () => void;
+        const gate = new Promise<void>(resolve => (release = resolve));
+        storage.register(new FakeStorageProvider('fake-2', new InMemoryDirectoryHandle('backup-2')));
+        vi.spyOn(storage.get('fake-2'), 'restore').mockImplementation(async config => (await gate, restore(config)));
+        if (when.startsWith('before')) await service.approveDeletions(['d1']);
+        const ready = start(['fake', 'fake-2']);
+        await flush();
+        if (when.startsWith('while')) await service.approveDeletions(['d1']);
+        release();
+        await ready;
+        expect(stored().approvedDeletions).toEqual(['d1']);
+        const spy = answer(() => ({}));
+        await service.runBackup('fake');
+        expect((spy.mock.contexts[0] as BackupEngine).getManifest().approvedDeletions).toEqual(['d1']);
+      });
+
+      it('a run stopped while it waits ends at once, and the next one still waits', async () => {
+        await start();
+        const { release, spy } = slowRun();
+        const old = service.runBackup();
+        await flush();
+        service.stop();
+        await start();
+        const stop = new AbortController();
+        const waiting = service.runBackup(undefined, { signal: stop.signal });
+        await flush();
+        stop.abort();
+        await waiting;
+        expect(service.providerStates()[0].status).toBe('idle');
+        const use = vi.spyOn(BackupEngine.prototype, 'useManifest');
+        const next = service.runBackup();
+        await flush();
+        expect(use).not.toHaveBeenCalled();
+        release();
+        await Promise.all([old, next]);
+        expect(use).toHaveBeenCalledTimes(1);
+        expect(spy.mock.calls.length).toBeGreaterThanOrEqual(2);
       });
 
       it('a call made while the engines are built again waits for them', async () => {
