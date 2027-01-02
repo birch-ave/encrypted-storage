@@ -20,6 +20,7 @@ import {
   VAULT_TRASH_DIR,
   isExcludedFromBackup,
   isMassDeletion,
+  type HeldDeletions,
 } from './backup.types';
 import { hasVaultFileHeader } from '../crypto/vault-cipher';
 import { isExternalSyncArtifact } from '../sync/external-sync';
@@ -258,6 +259,8 @@ export class BackupEngine {
   #deletedThere: ReadonlySet<string> = new Set();
   /** How many files the vault had when this run started. */
   #vaultFiles = 0;
+  /** What the user had been asked about when they gave the answer this run carries. */
+  #asked: HeldDeletions | undefined;
   /** Deletions confirmed just now, that no complete run has looked for yet. */
   readonly #justApproved = new Set<string>();
   /** Set when this run may not bring the index up to date after all. */
@@ -288,10 +291,14 @@ export class BackupEngine {
    * The index is what proves a deletion. A file that goes ahead of it is taken
    * for lost by the other devices, so deletions are last, and wait for the next
    * run when this one does not get the index done.
+   *
+   * `asked` names the held documents an answer in `opts` is about. Without it, the
+   * answer is about all that are held.
    */
   async sync(
     onProgress?: (progress: BackupProgress) => void,
     opts: SyncRunOptions = {},
+    asked?: HeldDeletions,
   ): Promise<BackupResult> {
     const result: BackupResult = {
       pushed: [],
@@ -309,6 +316,7 @@ export class BackupEngine {
     };
     const stopped = () => (result.aborted ||= !!opts.signal?.aborted);
     this.deletionsCounted = false;
+    this.#asked = asked;
     this.#deletions = [];
     this.#indexHeld = false;
     if (stopped()) return result;
@@ -488,6 +496,8 @@ export class BackupEngine {
     backupMap: Map<string, FileSnapshot>,
   ): RunSize {
     const size: RunSize = { files: 0, bytes: 0 };
+    // Brings entries back, so it is written even when neither copy has changed.
+    const reviving = !!this.merger?.mergeReviving && this.#kept.size + this.#bringingBack.size > 0;
     for (const path of paths) {
       const primary = primaryMap.get(path);
       const backup = backupMap.get(path);
@@ -498,7 +508,7 @@ export class BackupEngine {
         const theirs = !this.#isUnchanged(backup, base, 'backup');
         if (this.protectPrimary) bytes = mine || theirs ? primary.size : null;
         else if (this.protectBackup) bytes = theirs ? backup.size : null;
-        else if (mine && theirs) bytes = Math.max(primary.size, backup.size);
+        else if ((mine && theirs) || (path === DOCUMENT_INDEX && reviving)) bytes = Math.max(primary.size, backup.size);
         else if (mine || theirs) bytes = mine ? primary.size : backup.size;
       } else if (primary) {
         const deleted = !this.protectPrimary && !!base && this.#wasDeleted(path);
@@ -598,7 +608,9 @@ export class BackupEngine {
     const { deleted, mine, theirs } = await this.#readDeletions(paths, primaryMap, backupMap);
     this.#deleted = deleted;
     this.#deletedThere = new Set(theirs?.keys());
-    this.#vaultFiles = paths.filter((p) => primaryMap.has(p)).length;
+    // Without the documents that are off the list already: as recent deletions they
+    // are counted on top, whether their files have gone or not.
+    this.#vaultFiles = paths.filter((p) => primaryMap.has(p) && !mine?.has(deletionId(p))).length;
 
     const answeredOut = this.#answerOutgoing(opts.outgoingDeletion, mine);
     const answeredIn = this.#answerIncoming(opts.massDeletion);
@@ -745,10 +757,7 @@ export class BackupEngine {
    * Takes in the answer about deletions made in the backup. It applies to the
    * documents the user was asked about, `ids`, and to none that came later.
    */
-  #answerIncoming(
-    choice: MassDeletionChoice | undefined,
-    ids: string[] = this.manifest.heldDeletions?.incoming ?? [],
-  ): boolean {
+  #answerIncoming(choice: MassDeletionChoice | undefined, ids = this.#askedAbout('incoming')): boolean {
     if (!choice || choice === 'hold' || !ids.length) return false;
     if (choice === 'apply') {
       addApproved(this.manifest, ids);
@@ -757,14 +766,13 @@ export class BackupEngine {
       this.#dropApproved((id) => ids.includes(id));
       this.manifest.revive = [...new Set([...(this.manifest.revive ?? []), ...ids])];
     }
-    this.#setHeld('incoming', []);
-    this.#forgetRecent('incoming');
+    this.#settleHeld('incoming', ids);
     return true;
   }
 
   /** The same for deletions made in the vault. `mine` is what its index marks as deleted. */
   #answerOutgoing(choice: MassDeletionChoice | undefined, mine: Map<string, string> | null): boolean {
-    const ids = this.manifest.heldDeletions?.outgoing ?? [];
+    const ids = this.#askedAbout('outgoing');
     if (!choice || choice === 'hold' || !ids.length) return false;
     this.#dropBringBack((id) => ids.includes(id));
     if (choice === 'apply') {
@@ -776,9 +784,26 @@ export class BackupEngine {
         ...ids.map((id) => ({ id, deletedAt: mine?.get(id) ?? '' })),
       ];
     }
-    this.#setHeld('outgoing', []);
-    this.#forgetRecent('outgoing');
+    this.#settleHeld('outgoing', ids);
     return true;
+  }
+
+  /**
+   * The held documents the answer is about. Another run may have added to the
+   * hold between the answer and this run, and the user has not seen those.
+   */
+  #askedAbout(side: DeletionSide): string[] {
+    const held = this.manifest.heldDeletions?.[side] ?? [];
+    if (!this.#asked) return held;
+    const asked = new Set(this.#asked[side]);
+    return held.filter((id) => asked.has(id));
+  }
+
+  /** Ends the hold of the answered documents. The others stay held. */
+  #settleHeld(side: DeletionSide, answered: string[]): void {
+    const held = this.manifest.heldDeletions?.[side] ?? [];
+    this.#setHeld(side, held.filter((id) => !answered.includes(id)));
+    this.#forgetRecent(side);
   }
 
   #dropRevive(ids: string[]): void {
@@ -864,7 +889,7 @@ export class BackupEngine {
    * Looks at the vault's index once more before it is uploaded. A run can take
    * long, and documents the user deleted during it would leave the backup's list
    * with it unasked. When there are too many, they are held, and the index with
-   * them. Returns whether they are.
+   * them. Returns whether the index has to wait.
    */
   async #deletedMeanwhile(
     deletedBefore: ReadonlySet<string>,
@@ -872,7 +897,15 @@ export class BackupEngine {
     result: BackupResult,
   ): Promise<boolean> {
     if (!this.#deleted || this.protectPrimary || this.protectBackup) return false;
-    const now = await this.#deletedHere();
+    let now: Set<string>;
+    try {
+      now = await this.#deletedHere();
+    } catch (e) {
+      // What was copied until here still counts, so this is no reason to fail the run.
+      console.error('[BackupEngine] The index could not be read again before its upload:', e);
+      result.errors.push(DOCUMENT_INDEX);
+      return true;
+    }
     const approved = new Set(this.manifest.approvedDeletions);
     const found = this.#deletions
       .filter((d) => d.side === 'outgoing')
@@ -923,15 +956,23 @@ export class BackupEngine {
     result: BackupResult,
     stopped: () => boolean,
   ): Promise<void> {
-    const index = this.#deleted && (await this.#snapshot(this.primaryDir, DOCUMENT_INDEX));
-    const marked = this.#deleted && (await this.#deletionsIn(index ?? undefined));
-    // An index that cannot be read proves nothing.
-    if (this.#deleted && !marked) return;
-
-    // Saved again since the index step, or since the listing that step went by: the
-    // backup does not know of every deletion yet, and its index goes first.
-    const indexIsThere =
-      !this.#deleted || (!!index && this.#isUnchanged(index, this.manifest.files[DOCUMENT_INDEX], 'primary'));
+    let marked: Map<string, string> | null = null;
+    let indexIsThere = true;
+    if (this.#deleted) {
+      try {
+        const data = await (await this.#snapshot(this.primaryDir, DOCUMENT_INDEX))?.getData();
+        marked = data ? await this.#marksIn(data) : null;
+        // Saved again since the index step, or since the listing that step went by:
+        // the backup does not know of every deletion yet, and its index goes first.
+        // By content, since the time right after a write is not always the file's.
+        indexIsThere = !!data && (await sha256Hex(data)) === this.manifest.files[DOCUMENT_INDEX]?.baseSha256;
+      } catch (e) {
+        console.error('[BackupEngine] The index could not be read before the deletions:', e);
+        result.errors.push(DOCUMENT_INDEX);
+      }
+      // An index that cannot be read proves nothing.
+      if (!marked) return;
+    }
 
     const carried = new Set<string>();
     const counts: Record<DeletionSide, number> = { incoming: 0, outgoing: 0 };

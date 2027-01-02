@@ -59,7 +59,7 @@ export interface BackupManifest {
    * Document ids of the last hold, by direction: what an answer applies to. A
    * direction stays held while one of them is still waiting to be deleted.
    */
-  heldDeletions?: Partial<Record<DeletionSide, string[]>>;
+  heldDeletions?: HeldDeletions;
   /**
    * Documents deleted here that the user wants back (`outgoingDeletion: 'keep'`),
    * with the `deletedAt` seen at the answer. A later one means the document was
@@ -183,6 +183,17 @@ export interface RunSize {
  *   their entries in the index back on every device.
  */
 export type MassDeletionChoice = 'hold' | 'apply' | 'keep';
+
+/** Ids of held documents, by direction. */
+export type HeldDeletions = Partial<Record<DeletionSide, string[]>>;
+
+/** What an answer to held deletions is about, and who took it in. See `BackupService.currentQuestion`. */
+export interface RunAnswer {
+  /** What each destination had asked about, by provider type. */
+  asked: Record<string, HeldDeletions>;
+  /** The destinations that took the answer in. It counts once. */
+  given: Set<string>;
+}
 
 export interface SyncRunOptions {
   /** Answers a held deletion that was made in the backup. */

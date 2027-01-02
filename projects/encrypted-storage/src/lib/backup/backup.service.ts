@@ -20,6 +20,8 @@ import {
   needsNetwork,
   STALE_AFTER_MS,
   SyncRunOptions,
+  type HeldDeletions,
+  type RunAnswer,
 } from './backup.types';
 import { DriveAccessRevokedError } from '../storage/providers/google/gdrive-api.service';
 
@@ -191,6 +193,8 @@ export class BackupService {
   #closing = new AbortController();
   /** One at a time: whoever reads a stored manifest in order to write it back. */
   #manifestWrites = new VaultWriteLock();
+  /** The held deletions each destination last reported, by provider type. */
+  readonly #reportedHolds = new Map<string, HeldDeletions>();
   /** Deletions confirmed while there were no engines to tell yet. */
   #approvedEarly: string[] = [];
   /** While the engines of the open vault are built again. A run that starts then waits. */
@@ -429,9 +433,11 @@ export class BackupService {
       entries.push(await this.#authRequiredEntry(primaryDir, providerType));
     }
     this.#entries.set(entries);
-    const early = this.#approvedEarly;
-    this.#approvedEarly = [];
-    await this.#approve(early);
+    if (this.#vaultId === vaultId) {
+      const early = this.#approvedEarly;
+      this.#approvedEarly = [];
+      await this.#approve(early);
+    }
 
     this.#listenOnlineOffline();
 
@@ -480,6 +486,7 @@ export class BackupService {
       const key = manifestKey(vaultId, backup.providerType);
       this.#retire(key);
       // What is stored describes the folder before this one.
+      if (opts?.resetManifest) this.#reportedHolds.delete(backup.providerType);
       if (opts?.resetManifest) await this.#manifestWrites.run(() => this.#kv.del(key));
       // Locked meanwhile.
       if (this.#vaultId !== vaultId) return false;
@@ -547,6 +554,7 @@ export class BackupService {
     const key = this.#vaultId ? this.#manifestKey(providerType) : null;
     if (key) this.#retire(key);
     this.#destinations.delete(providerType);
+    this.#reportedHolds.delete(providerType);
     this.#entries.set(this.#entries().filter(e => e.providerType !== providerType));
     const { [providerType]: _removed, ...rest } = this.#drift();
     this.#drift.set(rest);
@@ -569,23 +577,22 @@ export class BackupService {
    * does its own; calls that wait and ask for the same share one run. One that
    * still waits when the vault is locked resolves without running.
    *
-   * `answered` collects the destinations that took in the answer `opts` carries.
-   * A caller that repeats a run passes the same set: an answer counts once, and
-   * what was held since is a new question.
+   * `answer` is for a caller that waits before this call or repeats it, see
+   * {@link currentQuestion}.
    */
   async runBackup(
     providerType?: string,
     opts: SyncRunOptions = {},
-    answered: Set<string> = new Set(),
+    answer: RunAnswer = this.currentQuestion(),
   ): Promise<boolean> {
     const runs = this.#runs;
-    return runs.run(runKey(providerType, opts), async () => {
+    return runs.run(runKey(providerType, opts, answer), async () => {
       let changedLocally = false;
       for (;;) {
         await this.#settingUp;
         if (runs !== this.#runs) return changedLocally;
         const generation = this.#generation;
-        const run = this.#runEngines(e => !providerType || e.providerType === providerType, opts, answered);
+        const run = this.#runEngines(e => !providerType || e.providerType === providerType, opts, answer);
         this.#inFlight = run;
         try {
           if (await run) changedLocally = true;
@@ -599,6 +606,16 @@ export class BackupService {
         if (!cutShort || opts.signal?.aborted) return changedLocally;
       }
     });
+  }
+
+  /**
+   * What an answer given now is about: the deletions each destination last
+   * reported as held. A run that is going may add to them, and a run can be
+   * repeated. Take this when the user answers, and pass it to every run the
+   * answer leads to, so it covers what they were asked about, once.
+   */
+  currentQuestion(): RunAnswer {
+    return { asked: Object.fromEntries(this.#reportedHolds), given: new Set() };
   }
 
   /**
@@ -678,7 +695,7 @@ export class BackupService {
   async #runEngines(
     filter: (entry: EngineEntry) => boolean,
     opts: SyncRunOptions,
-    answered: Set<string>,
+    answer: RunAnswer,
   ): Promise<boolean> {
     if (opts.signal?.aborted || !this.#entries().some(filter)) return false;
 
@@ -714,7 +731,7 @@ export class BackupService {
         if (!current()) break;
         // Removed or replaced while it waited its turn.
         if (!entry.engine || entry.link?.retired) continue;
-        const outcome = await this.#runEngine(entry, current, opts, answered);
+        const outcome = await this.#runEngine(entry, current, opts, answer);
         if (outcome.changedLocally) changedLocally = true;
         if (outcome.uploadedIndex) uploadedIndex = true;
       }
@@ -751,7 +768,7 @@ export class BackupService {
     entry: EngineEntry,
     current: () => boolean,
     opts: SyncRunOptions,
-    answered: Set<string>,
+    answer: RunAnswer,
   ): Promise<{ changedLocally: boolean; uploadedIndex: boolean }> {
     const outcome = { changedLocally: false, uploadedIndex: false };
     const { providerType, engine } = entry;
@@ -759,7 +776,7 @@ export class BackupService {
     const mine = () => current() && !link.retired;
     // Stopped by the caller, or by this service when it lets go of the engine.
     const abort = new AbortController();
-    const answer = answered.has(providerType) ? { massDeletion: undefined, outgoingDeletion: undefined } : {};
+    const given = answer.given.has(providerType) ? { massDeletion: undefined, outgoingDeletion: undefined } : {};
     const signals = [opts.signal, link.abort.signal].filter(s => !!s);
     const onAbort = () => abort.abort();
     for (const signal of signals) {
@@ -776,7 +793,7 @@ export class BackupService {
         if (progress.done < progress.total && now - lastPublished < PROGRESS_THROTTLE_MS) return;
         lastPublished = now;
         if (mine()) this.#updateEntry(providerType, { progress });
-      }, { ...opts, ...answer, signal: abort.signal });
+      }, { ...opts, ...given, signal: abort.signal }, answer.asked[providerType] ?? {});
 
       outcome.changedLocally = result.pulled.length > 0 || result.merged.length > 0;
       outcome.uploadedIndex = [...result.pushed, ...result.merged].some(p => SHARED_FILES.includes(p));
@@ -784,7 +801,10 @@ export class BackupService {
       // then: a run from before a lock can still be writing it.
       const untouched = result.exceeded || (result.aborted && !engine.deletionsCounted);
       if (!untouched) await this.#storeManifest(link, engine.getManifest());
-      if (mine()) this.#record(providerType, engine, result, opts);
+      if (mine()) {
+        this.#record(providerType, engine, result, opts);
+        this.#reportedHolds.set(providerType, engine.getManifest().heldDeletions ?? {});
+      }
     } catch (e) {
       if (!mine()) return outcome;
       if (e instanceof DriveAccessRevokedError) {
@@ -795,7 +815,7 @@ export class BackupService {
       console.error(`[BackupService] Backup engine error for "${providerType}":`, e);
       this.#updateEntry(providerType, { status: this.#failed(providerType), progress: null });
     } finally {
-      if (engine.deletionsCounted) answered.add(providerType);
+      if (engine.deletionsCounted) answer.given.add(providerType);
       for (const signal of signals) signal.removeEventListener('abort', onAbort);
     }
     return outcome;
@@ -988,6 +1008,9 @@ export class BackupService {
    */
   stop(): void {
     this.#reset();
+    // Nothing asked or confirmed in this vault reaches the next one.
+    this.#reportedHolds.clear();
+    this.#approvedEarly = [];
     this.#runs.drop();
     // The run that is going keeps the old one busy; another vault does not wait for it.
     this.#runs = new RunQueue(false);
@@ -1063,6 +1086,9 @@ export class BackupService {
       (task) => this.#writeLock.run(task),
       (current) => this.#storeManifest(link, current),
     );
+    // After an unlock the question is the stored one. Engines built again during a
+    // session keep to what was last reported.
+    if (!this.#reportedHolds.has(providerType)) this.#reportedHolds.set(providerType, manifest.heldDeletions ?? {});
     return { engine, link };
   }
 

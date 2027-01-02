@@ -1880,7 +1880,7 @@ describe('VaultService', () => {
         const r = await syncOpenVaultWith(folder);
         return !!(r.pulled.length || r.merged.length);
       });
-      Object.assign(backup, { runBackup });
+      Object.assign(backup, { runBackup, currentQuestion: () => ({ asked: {}, given: new Set() }) });
       await service.runBackup();
       expect(runBackup).toHaveBeenCalledTimes(2);
       const { items } = (await service.readEncrypted('manifest.enc')) as { items: { id: string }[] };

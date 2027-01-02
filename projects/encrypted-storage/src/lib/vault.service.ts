@@ -30,7 +30,7 @@ import { deleteVaultFiles } from './storage/vault-deletion';
 import { BackupService, SyncOptions } from './backup/backup.service';
 import { ManifestMerger } from './backup/manifest-merger';
 import { REJECT_ALL, VaultFileVerifier } from './backup/vault-file-verifier';
-import { type SyncRunOptions } from './backup/backup.types';
+import { type RunAnswer, type SyncRunOptions } from './backup/backup.types';
 import { copyBackupIntoVault } from './backup/restore-copy';
 import {
   holdsVaultData,
@@ -2973,14 +2973,14 @@ export class VaultService {
    */
   runBackup(providerType?: string, opts: SyncRunOptions = {}): Promise<void> {
     const session = this.#session;
-    return this.#runs.run(runKey(providerType, opts), async () => {
+    // Now, not when its turn comes: an answer is about what the user has seen.
+    const answer = this.#backup.currentQuestion();
+    return this.#runs.run(runKey(providerType, opts, answer), async () => {
       const keyId = this.#vault?.keyId;
-      // An answer is not given twice: the second run may hold what nobody was asked about.
-      const answered = new Set<string>();
-      await this.#runBackupOnce(session, providerType, opts, answered);
+      await this.#runBackupOnce(session, providerType, opts, answer);
       if (session !== this.#session) return;
       if (keyId && this.#vault && this.#vault.keyId !== keyId) {
-        await this.#runBackupOnce(session, providerType, opts, answered);
+        await this.#runBackupOnce(session, providerType, opts, answer);
       }
     });
   }
@@ -2989,9 +2989,9 @@ export class VaultService {
     session: number,
     providerType: string | undefined,
     opts: SyncRunOptions,
-    answered: Set<string>,
+    answer: RunAnswer,
   ): Promise<void> {
-    const pulled = await this.#backup.runBackup(providerType, opts, answered);
+    const pulled = await this.#backup.runBackup(providerType, opts, answer);
     // A run that finishes after logout must not rebuild the vault it was cleared
     // of, nor read into the one that is open now.
     if (session !== this.#session) return;

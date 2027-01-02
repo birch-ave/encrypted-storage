@@ -513,12 +513,17 @@ describe('BackupEngine in runs nobody started', () => {
     it('confirmed during a run that turns out to be over the limit, they are not lost', async () => {
       await inSync(30);
       await a.add('big');
-      const reading = vi.spyOn(ManifestMerger.prototype, 'deletionTimes').mockImplementationOnce(async () => {
-        a.engine.approveDeletions(['d0']);
-        return new Map();
-      });
+      // The first look at the index comes before the listing, when the run has
+      // nothing to take back yet. This is about the second.
+      const reading = vi
+        .spyOn(ManifestMerger.prototype, 'deletionTimes')
+        .mockImplementationOnce(async () => new Map())
+        .mockImplementationOnce(async () => {
+          a.engine.approveDeletions(['d0']);
+          return new Map();
+        });
       expect((await a.sync({ limit: { files: 0, bytes: 0 } })).exceeded).not.toBeNull();
-      expect(reading).toHaveBeenCalled();
+      expect(reading.mock.calls.length).toBeGreaterThanOrEqual(2);
       expect(a.manifest.approvedDeletions).toEqual(['d0']);
     });
 
@@ -872,6 +877,111 @@ describe('BackupEngine in runs nobody started', () => {
     for (const key of ['recentDeletions', 'approvedDeletions', 'heldDeletions', 'bringBack']) {
       expect(a.manifest).not.toHaveProperty(key);
     }
+  });
+
+  it('an answer about deletions made here does not cover those that came after the question', async () => {
+    await inSync(40);
+    await a.delete(...range(0, 12));
+    await a.sync();
+    await a.delete(...range(12, 22));
+    expect((await a.sync({ outgoingDeletion: 'apply' })).heldOutgoing.sort()).toEqual(paths(range(12, 22)));
+    expect(await filesIn(backup)).toHaveLength(40);
+    await a.sync({ outgoingDeletion: 'apply' });
+    expect(await filesIn(backup)).toHaveLength(18);
+  });
+
+  it.each([true, false])('deletions that reach the backup index during a run add up with earlier ones (carried over: %s)', async (before) => {
+    await inSync(40);
+    await b.delete(...range(0, 6));
+    await b.add('y');
+    await b.sync();
+    if (before) {
+      await a.sync();
+      await b.add('y2');
+      await b.sync();
+    }
+    duringUploadOf(before ? 'docs/y2.enc' : 'docs/y.enc', () => markInBackup(...range(6, 12)));
+    expect((await a.sync()).held.length).toBeGreaterThanOrEqual(6);
+    expect((await indexOf(a.dir)).deleted).toHaveLength(before ? 6 : 0);
+  });
+
+  it('half of a small vault is asked about, also one document at a time whose file stays', async () => {
+    await inSync(8);
+    let held = 0;
+    let run = 0;
+    for (; run < 8 && !held; run++) {
+      await markInBackup(`d${run}`);
+      held = (await a.sync()).held.length;
+    }
+    // vault.json and the index count as files: the fifth of ten.
+    expect(run).toBe(5);
+    expect((await indexOf(a.dir)).deleted).toHaveLength(4);
+  });
+
+  it('deletes in the same run that merged the index, when a file reports another time right after a write', async () => {
+    await inSync(5);
+    await b.add('x');
+    await b.sync();
+    await a.delete('d0');
+    // Like the native storage: the handle that wrote says now, a later look says what the disk has.
+    const fresh = a.dir.getFileHandle.bind(a.dir);
+    vi.spyOn(a.dir, 'getFileHandle').mockImplementation(async (name, options) => {
+      const handle = await fresh(name, options);
+      let wrote = false;
+      return new Proxy(handle, {
+        get(target, key) {
+          const value = Reflect.get(target, key, target);
+          if (typeof value !== 'function') return value;
+          if (key === 'createWritable') return (...args: []) => ((wrote = true), value.apply(target, args));
+          if (key !== 'getFile') return value.bind(target);
+          return async () => {
+            const file = await value.call(target);
+            return wrote ? { ...file, lastModified: file.lastModified + 0.5 } : file;
+          };
+        },
+      });
+    });
+    const result = await a.sync();
+    expect(result.merged).toEqual(['manifest.enc']);
+    expect(await filesIn(backup)).not.toContain('d0');
+  });
+
+  it.each(['before its upload', 'before the deletions'])('an index that cannot be read %s does not lose what the run did', async (when) => {
+    await inSync(5);
+    await a.delete('d0');
+    await a.add('x');
+    const fresh = a.dir.getFileHandle.bind(a.dir);
+    let broken = false;
+    vi.spyOn(a.dir, 'getFileHandle').mockImplementation(async (name, options) => {
+      if (broken && name === 'manifest.enc') throw new DOMException('busy', 'NoModificationAllowedError');
+      return fresh(name, options);
+    });
+    if (when === 'before its upload') duringUploadOf('docs/x.enc', async () => (broken = true));
+    const result = await a.sync({}, ({ done }) => {
+      // vault.json, six documents, the index.
+      if (when === 'before the deletions' && done === 8) broken = true;
+    });
+    expect(broken).toBe(true);
+    expect(result.pushed).toContain('docs/x.enc');
+    expect(result.errors).toEqual(['manifest.enc']);
+    expect(await filesIn(backup)).toContain('d0');
+    broken = false;
+    await a.sync();
+    expect(await filesIn(backup)).toEqual(['d1', 'd2', 'd3', 'd4', 'x']);
+  });
+
+  it('the limit counts the index that a document coming back rewrites', async () => {
+    await inSync(30);
+    await a.delete(...range(0, 12));
+    await a.sync();
+    const docs = await docsOf(backup);
+    const good = await bytesOf(docs, 'd3.enc');
+    docs.addFile('d3.enc', 'damaged');
+    await a.sync({ outgoingDeletion: 'keep' });
+    docs.addFile('d3.enc', good);
+    expect((await a.sync({ limit: { files: 1, bytes: 1e9 } })).exceeded?.files).toBe(2);
+    await a.sync({ limit: { files: 2, bytes: 1e9 } });
+    expect((await indexOf(backup)).deleted).toEqual([]);
   });
 
   describe('deletions in portions', () => {

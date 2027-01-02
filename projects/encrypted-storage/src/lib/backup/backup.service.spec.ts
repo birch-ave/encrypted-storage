@@ -1055,10 +1055,10 @@ describe('BackupService', () => {
       const gate = new Promise<void>(resolve => (release = resolve));
       const sync = BackupEngine.prototype.sync;
       let first = true;
-      const spy = vi.spyOn(BackupEngine.prototype, 'sync').mockImplementation(async function (this: BackupEngine, p, o) {
+      const spy = vi.spyOn(BackupEngine.prototype, 'sync').mockImplementation(async function (this: BackupEngine, p, o, asked) {
         const held = first;
         first = false;
-        const result = await sync.call(this, p, held ? { ...o, signal: undefined } : o);
+        const result = await sync.call(this, p, held ? { ...o, signal: undefined } : o, asked);
         if (held) await gate;
         return result;
       });
@@ -1393,6 +1393,61 @@ describe('BackupService', () => {
         expect(spy.mock.calls.map(([, o]) => o?.massDeletion)).toEqual(['keep', second]);
         expect(spy.mock.calls[1][1]!.signal!.aborted).toBe(false);
         expect(service.providerStates()[0].status).toBe('idle');
+      });
+
+      it.each(['incoming', 'outgoing'] as const)('an answer that waits behind a run covers only what was asked (%s)', async side => {
+        await start();
+        let held = ['d1'];
+        let gate = Promise.resolve();
+        const spy = vi.spyOn(BackupEngine.prototype, 'sync').mockImplementation(async function (this: BackupEngine) {
+          await gate;
+          this.deletionsCounted = true;
+          this.getManifest().heldDeletions = { [side]: held };
+          return empty();
+        });
+        await service.runBackup();
+        // A run nobody started finds more while the user answers.
+        held = ['d1', 'd2'];
+        let release!: () => void;
+        gate = new Promise<void>(resolve => (release = resolve));
+        const running = service.runBackup();
+        await flush();
+        const answered = service.resolveHeldDeletions('fake', 'apply', side);
+        release();
+        await Promise.all([running, answered]);
+        expect(spy.mock.calls[2][2]).toEqual({ [side]: ['d1'] });
+        await service.resolveHeldDeletions('fake', 'apply', side);
+        expect(spy.mock.calls[3][2]).toEqual({ [side]: ['d1', 'd2'] });
+      });
+
+      it('the question of the session before can be answered after an unlock', async () => {
+        persistence.store.set(KEY, { version: 1, vaultId: VAULT_ID, backupType: 'fake', files: {}, lastSyncedAt: '', heldDeletions: { outgoing: ['d1'] } });
+        await start();
+        const spy = answer(() => ({}));
+        await service.resolveHeldDeletions('fake', 'apply', 'outgoing');
+        expect(spy.mock.calls[0][2]).toEqual({ outgoing: ['d1'] });
+      });
+
+      it('deletions confirmed in a vault without a destination do not reach the next vault', async () => {
+        await service.approveDeletions(['d1']);
+        service.stop();
+        await start();
+        // Before a run, which would drop them.
+        expect(stored()?.approvedDeletions).toBeUndefined();
+        const spy = answer(() => ({}));
+        await service.runBackup();
+        expect((spy.mock.contexts[0] as BackupEngine).getManifest().approvedDeletions).toBeUndefined();
+      });
+
+      it.each([
+        [{ rejected: ['vault.json'] }, 'error'],
+        [{ damaged: ['vault.json'] }, 'error'],
+        [{ damaged: ['vault.json'], pushed: ['vault.json'] }, 'idle'],
+      ])('a run for vault.json alone that reports %j ends as %s', async (result, status) => {
+        await start();
+        answer(() => result);
+        await service.runBackup('fake', { only: 'descriptor' });
+        expect(service.providerStates()[0].status).toBe(status);
       });
 
       it('an index uploaded before the engines were built again is still reported', async () => {

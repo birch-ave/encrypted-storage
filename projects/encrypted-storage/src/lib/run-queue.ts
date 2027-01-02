@@ -1,4 +1,4 @@
-import type { SyncRunOptions } from './backup/backup.types';
+import type { RunAnswer, SyncRunOptions } from './backup/backup.types';
 
 interface Waiting<T> {
   /** What the call asks for; null for one that is never shared. */
@@ -53,9 +53,10 @@ export class RunQueue<T> {
 
 /**
  * The {@link RunQueue} key of a run: equal for two calls that ask for the same.
+ * Two answers are only the same when they answer the same question.
  * Null with a `signal`, which stops the run of its own caller only.
  */
-export function runKey(providerType: string | undefined, opts: SyncRunOptions): string | null {
+export function runKey(providerType: string | undefined, opts: SyncRunOptions, answer?: RunAnswer): string | null {
   if (opts.signal) return null;
   const { massDeletion, outgoingDeletion, limit, only } = opts;
   return JSON.stringify([
@@ -64,5 +65,6 @@ export function runKey(providerType: string | undefined, opts: SyncRunOptions): 
     outgoingDeletion ?? null,
     limit ? [String(limit.files), String(limit.bytes)] : null,
     only ?? null,
+    massDeletion || outgoingDeletion ? answer?.asked ?? null : null,
   ]);
 }

@@ -130,11 +130,11 @@ describe('VaultService backup runs', () => {
     const sync = BackupEngine.prototype.sync;
     const options: (SyncRunOptions | undefined)[] = [];
     let first = true;
-    vi.spyOn(BackupEngine.prototype, 'sync').mockImplementation(async function (this: BackupEngine, progress, opts) {
+    vi.spyOn(BackupEngine.prototype, 'sync').mockImplementation(async function (this: BackupEngine, progress, opts, asked) {
       options.push(opts);
       const held = first;
       first = false;
-      const result = await sync.call(this, progress, opts);
+      const result = await sync.call(this, progress, opts, asked);
       if (held) {
         reached();
         await gate;
@@ -210,6 +210,26 @@ describe('VaultService backup runs', () => {
 
     expect(service.vaultInfo!.keyId).not.toBe(keyId);
     expect(options.map((o) => o?.massDeletion)).toEqual(['keep', undefined]);
+  });
+
+  it('an answer covers what was asked when it was given, not what a run before it finds', async () => {
+    await open('v');
+    await add(...range(0, 40));
+    await service.runBackup();
+    await remove(...range(0, 12));
+    await service.runBackup();
+    expect(backups.syncReports()['fake'].heldOutgoing).toBe(12);
+    await remove(...range(12, 15));
+    const { release, working } = holdNextRun();
+    const running = service.runBackup();
+    await working;
+    const answer = service.runBackup('fake', { outgoingDeletion: 'apply' });
+    release();
+    await Promise.all([running, answer]);
+    expect(backups.syncReports()['fake'].heldOutgoing).toBe(3);
+    expect(await docsIn(clouds.get('v')!)).toBe(40);
+    await service.runBackup('fake', { outgoingDeletion: 'apply' });
+    expect(await docsIn(clouds.get('v')!)).toBe(25);
   });
 
   it('nothing asked for in one vault reaches the next one', async () => {
