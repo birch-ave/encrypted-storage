@@ -290,6 +290,29 @@ describe('VaultService backup runs', () => {
       release();
     });
 
+    it('another save that starts right after holds the reload up again', async () => {
+      await addedElsewhere('d1');
+      const first = await slowSave();
+      await service.runBackup();
+      const second = await slowSave();
+      first.finish();
+      await first.saved;
+      const third = await slowSave();
+      second.finish();
+      await second.saved;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(reloads).toBe(0);
+      third.finish();
+      // And one that only starts once the reload is on its way.
+      const last = third.saved.then(() => slowSave());
+      const { finish, saved } = await last;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(reloads).toBe(0);
+      finish();
+      await saved;
+      await vi.waitFor(() => expect(reloads).toBe(1));
+    });
+
     it('a lock forgets the reload', async () => {
       await addedElsewhere('d1');
       const { finish, saved } = await slowSave();

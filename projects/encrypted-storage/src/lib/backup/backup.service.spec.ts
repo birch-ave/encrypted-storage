@@ -1368,8 +1368,102 @@ describe('BackupService', () => {
         await start();
         release();
         await Promise.all([old, waiting]);
+        // The one that was cut short, again on the new engines, and the one that waited.
+        expect(spy.mock.calls.map(([, o]) => o?.massDeletion)).toEqual([undefined, undefined, 'keep']);
+      });
+
+      it('an answer that was cut short by a new key is given again on the new engines', async () => {
+        await start();
+        const { release, spy } = slowRun();
+        const answered = service.resolveHeldDeletions('fake', 'keep');
+        await flush();
+        const again = start();
+        release();
+        await Promise.all([again, answered]);
+        expect(spy.mock.calls.map(([, o]) => o?.massDeletion)).toEqual(['keep', 'keep']);
+        expect(spy.mock.calls[1][1]!.signal!.aborted).toBe(false);
+        expect(service.providerStates()[0].status).toBe('idle');
+      });
+
+      it('a call made while the engines are built again waits for them', async () => {
+        await start();
+        const sync = answer(() => ({}));
+        const again = start();
+        const run = service.runBackup();
+        await Promise.all([again, run]);
+        expect(sync).toHaveBeenCalledTimes(1);
+      });
+
+      it.each(['removed', 'replaced'])('from before a lock stores nothing once its destination was %s', async how => {
+        await start();
+        await service.runBackup();
+        const { release } = slowRun();
+        const old = service.runBackup();
+        await flush();
+        service.stop();
+        await start();
+        if (how === 'removed') await service.removeEngine('fake');
+        else await service.addEngine(asHandle(primary), VAULT_ID, backup(), { resetManifest: true });
+        release();
+        await old;
+        expect(stored()).toBeUndefined();
+      });
+
+      it('a destination connected anew starts from nothing, whatever is stored by then', async () => {
+        await start();
+        await service.runBackup();
+        const { release, spy } = slowRun();
+        const old = service.runBackup();
+        await flush();
+        service.stop();
+        await start();
+        await service.addEngine(asHandle(primary), VAULT_ID, backup(), { resetManifest: true });
+        persistence.store.set(KEY, { version: 1, vaultId: VAULT_ID, backupType: 'fake', files: {}, lastSyncedAt: 'old' });
+        const use = vi.spyOn(BackupEngine.prototype, 'useManifest');
+        const next = service.runBackup();
+        release();
+        await Promise.all([old, next]);
         expect(spy).toHaveBeenCalledTimes(2);
-        expect(spy.mock.calls[1][1]).toMatchObject({ massDeletion: 'keep' });
+        expect(use).not.toHaveBeenCalled();
+      });
+
+      it('another destination connected at its end does not put it back to running', async () => {
+        storage.register(new FakeStorageProvider('fake-2', new InMemoryDirectoryHandle('backup-2')));
+        await start();
+        let store!: () => void;
+        const gate = new Promise<void>(resolve => (store = resolve));
+        const set = persistence.set;
+        persistence.set = async (key, value) => (await gate, set(key, value));
+        const run = service.runBackup();
+        await vi.waitFor(() => expect(backupDir.hasFile('a.enc')).toBe(true));
+        await flush();
+        const added = service.addEngine(asHandle(primary), VAULT_ID, backup('fake-2'), { resetManifest: true });
+        await flush();
+        store();
+        await Promise.all([run, added]);
+        expect(service.providerStates().map(s => s.status)).toEqual(['idle', 'idle']);
+      });
+
+      it('a state that cannot be read ends the next run with an error, and is tried again', async () => {
+        await start();
+        const { release, spy } = slowRun();
+        const old = service.runBackup();
+        await flush();
+        service.stop();
+        await start();
+        release();
+        await old;
+        const get = persistence.get;
+        persistence.get = async () => Promise.reject(new Error('connection lost'));
+        await service.runBackup();
+        expect(service.providerStates()[0].status).toBe('error');
+        expect(service.isBackingUp()).toBe(false);
+        persistence.get = get;
+        const use = vi.spyOn(BackupEngine.prototype, 'useManifest');
+        await service.runBackup();
+        expect(use).toHaveBeenCalledTimes(1);
+        expect(spy).toHaveBeenCalledTimes(2);
+        expect(service.providerStates()[0].status).toBe('idle');
       });
 
       it('when its destination is removed: nothing of it comes back', async () => {

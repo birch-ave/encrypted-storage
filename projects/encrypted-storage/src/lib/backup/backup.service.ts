@@ -191,6 +191,8 @@ export class BackupService {
   #closing = new AbortController();
   /** One at a time: whoever reads a stored manifest in order to write it back. */
   #manifestWrites = new VaultWriteLock();
+  /** While the engines of the open vault are built again. A run that starts then waits. */
+  #settingUp: Promise<void> | null = null;
   /** Every destination of the open vault, also one without an engine. */
   #destinations = new Set<string>();
   /** True while engines are syncing; a freshness check stands down meanwhile. */
@@ -369,6 +371,23 @@ export class BackupService {
     sync: SyncOptions = {},
     authRequired: string[] = [],
   ): Promise<void> {
+    const settingUp = this.#initialize(primaryDir, vaultId, backups, sync, authRequired);
+    const settled = settingUp.catch(() => {});
+    this.#settingUp = settled;
+    try {
+      await settingUp;
+    } finally {
+      if (this.#settingUp === settled) this.#settingUp = null;
+    }
+  }
+
+  async #initialize(
+    primaryDir: FileSystemDirectoryHandle,
+    vaultId: string,
+    backups: VaultBackup[],
+    sync: SyncOptions,
+    authRequired: string[],
+  ): Promise<void> {
     // The same vault again, as after a key change: calls that wait for a run stay.
     if (this.#vaultId === vaultId) this.#reset();
     else this.stop();
@@ -450,14 +469,12 @@ export class BackupService {
         ? this.#createEmptyManifest(backup.providerType)
         : await this.#loadManifest(primaryDir, backup.providerType)
           ?? this.#createEmptyManifest(backup.providerType);
-      const current = this.#entries();
-      const idx = current.findIndex(e => e.providerType === backup.providerType);
-      this.#retire(current[idx]);
+      const key = manifestKey(vaultId, backup.providerType);
+      this.#retire(key);
       // What is stored describes the folder before this one.
-      if (opts?.resetManifest) {
-        const key = this.#manifestKey(backup.providerType);
-        await this.#manifestWrites.run(() => this.#kv.del(key));
-      }
+      if (opts?.resetManifest) await this.#manifestWrites.run(() => this.#kv.del(key));
+      // Locked meanwhile.
+      if (this.#vaultId !== vaultId) return false;
 
       const entry: EngineEntry = {
         ...this.#createEngine(primaryDir, backupDir, manifest, backup.providerType),
@@ -467,6 +484,8 @@ export class BackupService {
         lastSynced: manifest.lastSyncedAt || null,
       };
 
+      const current = this.#entries();
+      const idx = current.findIndex(e => e.providerType === backup.providerType);
       if (idx !== -1) {
         const updated = [...current];
         updated[idx] = entry;
@@ -518,7 +537,7 @@ export class BackupService {
   async removeEngine(providerType: string): Promise<void> {
     // Before stop() below forgets which vault this is.
     const key = this.#vaultId ? this.#manifestKey(providerType) : null;
-    this.#retire(this.#entries().find(e => e.providerType === providerType));
+    if (key) this.#retire(key);
     this.#destinations.delete(providerType);
     this.#entries.set(this.#entries().filter(e => e.providerType !== providerType));
     const { [providerType]: _removed, ...rest } = this.#drift();
@@ -543,14 +562,25 @@ export class BackupService {
    * still waits when the vault is locked resolves without running.
    */
   async runBackup(providerType?: string, opts: SyncRunOptions = {}): Promise<boolean> {
-    return this.#runs.run(runKey(providerType, opts), async () => {
-      const run = this.#runEngines(e => !providerType || e.providerType === providerType, opts);
-      this.#inFlight = run;
-      try {
-        return await run;
-      } finally {
-        // stop() may have let go of this run already, and the next vault started its own.
-        if (this.#inFlight === run) this.#inFlight = null;
+    const runs = this.#runs;
+    return runs.run(runKey(providerType, opts), async () => {
+      let changedLocally = false;
+      for (;;) {
+        await this.#settingUp;
+        if (runs !== this.#runs) return changedLocally;
+        const generation = this.#generation;
+        const run = this.#runEngines(e => !providerType || e.providerType === providerType, opts);
+        this.#inFlight = run;
+        try {
+          if (await run) changedLocally = true;
+        } finally {
+          // stop() may have let go of this run already, and the next vault started its own.
+          if (this.#inFlight === run) this.#inFlight = null;
+        }
+        // Cut short because the same vault was set up again, as after a key change.
+        // Its caller, and the answer it may carry, get a whole run on the new engines.
+        const cutShort = generation !== this.#generation && runs === this.#runs;
+        if (!cutShort || opts.signal?.aborted) return changedLocally;
       }
     });
   }
@@ -661,6 +691,12 @@ export class BackupService {
         const outcome = await this.#runEngine(entry, current, opts);
         if (outcome.changedLocally) changedLocally = true;
         if (outcome.uploadedIndex) uploadedIndex = true;
+      }
+    } catch (e) {
+      console.error('[BackupService] The state a run before the lock left could not be read:', e);
+      if (!current()) return changedLocally;
+      for (const { providerType } of toRun) {
+        this.#updateEntry(providerType, { status: 'error', progress: null });
       }
     } finally {
       if (current()) this.#syncing = false;
@@ -1015,11 +1051,17 @@ export class BackupService {
     });
   }
 
-  /** Lets go of one engine: its run stops, and its manifest is not stored any more. */
-  #retire(entry: EngineEntry | undefined): void {
-    if (!entry?.link) return;
-    entry.link.retired = true;
-    entry.link.abort.abort();
+  /**
+   * Lets go of every engine whose manifest is stored under `key`, also one from
+   * before a lock: its run stops, and its manifest is not stored any more.
+   */
+  #retire(key: string): void {
+    const leftovers = [...this.#leftovers.values()].flatMap(l => l.links);
+    for (const link of [...this.#entries().flatMap(e => e.link ?? []), ...leftovers]) {
+      if (link.key !== key) continue;
+      link.retired = true;
+      link.abort.abort();
+    }
   }
 
   /**
@@ -1048,12 +1090,17 @@ export class BackupService {
     // Closed, or stopped by the caller: whoever runs next waits again.
     if (!current() || (!ended && !timedOut)) return;
     if (!ended) for (const link of leftover.links) link.retired = true;
-    this.#leftovers.delete(vaultId);
 
+    const found = new Map<BackupEngine, BackupManifest | undefined>();
     for (const { engine, providerType, fresh } of this.#entries()) {
       if (!engine || fresh) continue;
-      const stored = await this.#kv.get<BackupManifest>(manifestKey(vaultId, providerType));
+      found.set(engine, await this.#kv.get<BackupManifest>(manifestKey(vaultId, providerType)));
       if (!current()) return;
+    }
+    // Only now: a manifest that could not be read is tried again by the next run.
+    this.#leftovers.delete(vaultId);
+    for (const { engine, providerType } of this.#entries()) {
+      const stored = found.get(engine);
       if (!stored) continue;
       engine.useManifest(withApproved(stored, engine.getManifest().approvedDeletions ?? []));
       this.#updateEntry(providerType, { lastSynced: stored.lastSyncedAt || null });

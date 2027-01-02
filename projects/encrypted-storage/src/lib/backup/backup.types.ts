@@ -50,7 +50,10 @@ export interface BackupManifest {
   revive?: string[];
   /** Deletions carried over in the last 24 hours ({@link RECENT_DELETIONS_MS}), without confirmed ones. */
   recentDeletions?: { at: number; count: number; side: DeletionSide }[];
-  /** Document ids whose deletion the user confirmed and that is not carried out yet. */
+  /**
+   * Document ids whose deletion is settled and not carried out yet: the user
+   * confirmed it, or it was counted when the document left this device's list.
+   */
   approvedDeletions?: string[];
   /**
    * Document ids of the last hold, by direction: what an answer applies to. A

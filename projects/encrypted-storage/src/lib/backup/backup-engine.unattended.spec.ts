@@ -165,6 +165,29 @@ describe('BackupEngine in runs nobody started', () => {
     vi.restoreAllMocks();
   });
 
+  /** Runs `task` once, while the next run uploads the file at `path`. */
+  function duringUploadOf(path: string, task: () => Promise<unknown>): void {
+    const verify = VaultFileVerifier.prototype.verify;
+    let done = false;
+    vi.spyOn(VaultFileVerifier.prototype, 'verify').mockImplementation(async function (this: VaultFileVerifier, p, data) {
+      if (p === path && !done) {
+        done = true;
+        await task();
+      }
+      return verify.call(this, p, data);
+    });
+  }
+
+  /** Another device marks these in the backup's index and leaves their files where they are. */
+  async function markInBackup(...ids: string[]): Promise<void> {
+    const at = new Date().toISOString();
+    const items = (await itemsOf(backup)).map((i) => (ids.includes(i.id) ? { ...i, updatedAt: at, deletedAt: at } : i));
+    const sealed = await cipher.sealJson('manifest', 'manifest.enc', { version: 2, items, collections: [] });
+    const writable = await (await backup.getFileHandle('manifest.enc')).createWritable();
+    await writable.write(new Uint8Array(sealed));
+    await writable.close();
+  }
+
   const pass = (ms: number) => vi.setSystemTime((now += ms));
 
   describe('the limit', () => {
@@ -227,6 +250,34 @@ describe('BackupEngine in runs nobody started', () => {
       const second = await b.sync({ limit: { files: 1, bytes: 1e9 } });
       expect(second.exceeded).toBeNull();
       expect(second.trashed).toHaveLength(3);
+    });
+
+    it('counts downloads, and a file that changed on both sides once with its larger size', async () => {
+      await inSync(3);
+      await a.add('x', 'y');
+      await a.sync();
+      await b.add('z');
+      const size = async (dir: InMemoryDirectoryHandle, name: string) => (await bytesOf(dir, name)).byteLength;
+      const docs = await docsOf(backup);
+      const expected = {
+        files: 4,
+        bytes:
+          (await size(docs, 'x.enc')) +
+          (await size(docs, 'y.enc')) +
+          (await size(await docsOf(b.dir), 'z.enc')) +
+          Math.max(await size(b.dir, 'manifest.enc'), await size(backup, 'manifest.enc')),
+      };
+      expect((await b.sync({ limit: { files: 0, bytes: 0 } })).exceeded).toEqual(expected);
+    });
+
+    it('counts what "keep" downloads, and the question stays when it is too much', async () => {
+      await inSync(30);
+      await a.delete(...range(0, 12));
+      await a.sync();
+      const result = await a.sync({ outgoingDeletion: 'keep', limit: { files: 12, bytes: 1e9 } });
+      // The documents and the index.
+      expect(result.exceeded?.files).toBe(13);
+      expect((await a.sync()).heldOutgoing).toHaveLength(12);
     });
 
     it('does not count what a reader or a mirror never copies', async () => {
@@ -454,24 +505,192 @@ describe('BackupEngine in runs nobody started', () => {
     it('made while a long upload was going stay in the index of the backup, and are held', async () => {
       await inSync(30);
       await a.add('x', 'y');
-      const verify = VaultFileVerifier.prototype.verify;
-      let deleted = false;
-      vi.spyOn(VaultFileVerifier.prototype, 'verify').mockImplementation(async function (this: VaultFileVerifier, path, data) {
-        if (path === 'docs/y.enc' && !deleted) {
-          deleted = true;
-          await a.delete(...range(0, 12));
-        }
-        return verify.call(this, path, data);
-      });
+      duringUploadOf('docs/y.enc', () => a.delete(...range(0, 12)));
 
       const result = await a.sync();
 
-      expect(deleted).toBe(true);
       expect(result.pushed.sort()).toEqual(['docs/x.enc', 'docs/y.enc']);
       expect((await indexOf(backup)).deleted).toEqual([]);
       expect((await a.sync()).heldOutgoing).toHaveLength(12);
       expect(await filesIn(backup)).toHaveLength(32);
     });
+  });
+
+  describe('deletions made here while a run is going', () => {
+    it('are held when they fall into the listing of the backup', async () => {
+      await inSync(30);
+      await a.add('x');
+      const real = backup;
+      // The vault is listed by then; the cloud takes its time.
+      const entries = InMemoryDirectoryHandle.prototype[Symbol.asyncIterator];
+      let deleted = false;
+      real[Symbol.asyncIterator] = async function* () {
+        if (!deleted) {
+          deleted = true;
+          await new Promise((resolve) => setTimeout(resolve, 30));
+          await a.delete(...range(0, 12));
+        }
+        yield* entries.call(real);
+      };
+
+      await a.sync();
+
+      expect(deleted).toBe(true);
+      expect((await indexOf(backup)).deleted).toEqual([]);
+      expect((await a.sync()).heldOutgoing).toHaveLength(12);
+    });
+
+    it('add up with those from before it', async () => {
+      await inSync(30);
+      await a.delete(...range(0, 6));
+      await a.add('x');
+      duringUploadOf('docs/x.enc', () => a.delete(...range(6, 12)));
+      await a.sync();
+      expect((await indexOf(backup)).deleted).toEqual([]);
+      expect((await a.sync()).heldOutgoing).toHaveLength(12);
+    });
+
+    it('add up with those of the last 24 hours', async () => {
+      await inSync(30);
+      await a.delete(...range(0, 6));
+      await a.sync();
+      await a.add('x');
+      duringUploadOf('docs/x.enc', () => a.delete(...range(6, 12)));
+      await a.sync();
+      expect((await indexOf(backup)).deleted).toHaveLength(6);
+      expect((await a.sync()).heldOutgoing).toHaveLength(6);
+    });
+
+    it('go without a question when they were confirmed during it', async () => {
+      await inSync(30);
+      await a.add('x');
+      duringUploadOf('docs/x.enc', async () => {
+        a.engine.approveDeletions(range(0, 12));
+        await a.delete(...range(0, 12));
+      });
+      expect((await a.sync()).heldOutgoing).toEqual([]);
+      expect((await a.sync()).heldOutgoing).toEqual([]);
+      expect(await filesIn(backup)).toHaveLength(19);
+    });
+
+    it('may be confirmed during it and made after it', async () => {
+      await inSync(30);
+      await a.add('x');
+      duringUploadOf('docs/x.enc', async () => a.engine.approveDeletions(range(0, 12)));
+      await a.sync();
+      expect(a.manifest.approvedDeletions).toHaveLength(12);
+      await a.delete(...range(0, 12));
+      expect((await a.sync()).heldOutgoing).toEqual([]);
+      expect(await filesIn(backup)).toHaveLength(19);
+    });
+  });
+
+  it('a document deleted here whose file changed in the backup counts as deleted', async () => {
+    await inSync(30);
+    await a.delete(...range(0, 10));
+    (await docsOf(backup)).addFile('d3.enc', new Uint8Array(await cipher.seal('doc', 'd3', new Uint8Array(99))));
+    expect((await a.sync()).heldOutgoing).toHaveLength(10);
+  });
+
+  it('"keep" offers a document whose file cannot be downloaded again, and "apply" gives it up', async () => {
+    await inSync(30);
+    await a.delete(...range(0, 12));
+    await a.sync();
+    const file = await (await docsOf(backup)).getFileHandle('d3.enc');
+    const real = await file.getFile();
+    vi.spyOn(file, 'getFile').mockImplementation(async () => ({
+      ...real,
+      arrayBuffer: async () => Promise.reject(new Error('503')),
+    }));
+    const result = await a.sync({ outgoingDeletion: 'keep' });
+    expect(result.errors).toEqual(['docs/d3.enc']);
+    expect(result.heldOutgoing).toEqual(['docs/d3.enc']);
+    expect((await docsOf(backup)).hasFile('d3.enc')).toBe(true);
+    await a.sync({ outgoingDeletion: 'apply' });
+    expect((await docsOf(backup)).hasFile('d3.enc')).toBe(false);
+  });
+
+  describe('an index in the backup that marks more than it should', () => {
+    it('in portions whose files stay: the second one is asked about', async () => {
+      await inSync(60);
+      await markInBackup(...range(0, 9));
+      expect((await a.sync()).held).toEqual([]);
+      await markInBackup(...range(9, 18));
+      expect((await a.sync()).held).toHaveLength(9);
+      expect((await indexOf(a.dir)).deleted).toHaveLength(9);
+    });
+
+    it('counts a document once, when it leaves the list and not again when its file goes', async () => {
+      await inSync(60);
+      await markInBackup(...range(0, 9));
+      await a.sync();
+      for (const id of range(0, 9)) await (await docsOf(backup)).removeEntry(`${id}.enc`);
+      const result = await a.sync();
+      expect(result.held).toEqual([]);
+      expect(result.trashed).toHaveLength(9);
+      expect(a.manifest.recentDeletions).toEqual([{ at: now, count: 9, side: 'incoming' }]);
+      expect(a.manifest.approvedDeletions).toBeUndefined();
+    });
+
+    it.each([false, true])('while the run is uploading: nothing leaves the list (reader: %s)', async (readOnly) => {
+      await inSync(30);
+      // Something that makes the run take in the backup's index at all.
+      await b.add('x', 'y');
+      await b.sync();
+      a.readOnly = readOnly;
+      duringUploadOf('docs/y.enc', () => markInBackup(...range(0, 12)));
+
+      const result = await a.sync();
+
+      expect(result.held).toHaveLength(12);
+      expect(result.errors).toEqual([]);
+      expect((await indexOf(a.dir)).deleted).toEqual([]);
+      expect(await filesIn(a.dir)).toHaveLength(32);
+      // And the question stays, and can be answered.
+      expect((await a.sync()).held).toHaveLength(12);
+      expect((await a.sync({ massDeletion: 'apply' })).held).toEqual([]);
+      expect((await indexOf(a.dir)).deleted).toHaveLength(12);
+    });
+
+    it('that cannot be downloaded ends the run instead of reading as nothing deleted', async () => {
+      await inSync(30);
+      await markInBackup(...range(0, 12));
+      for (const id of range(0, 12)) await (await docsOf(backup)).removeEntry(`${id}.enc`);
+      const file = await backup.getFileHandle('manifest.enc');
+      const real = await file.getFile();
+      const read = vi.spyOn(file, 'getFile');
+      read.mockImplementationOnce(async () => real); // the listing
+      read.mockImplementationOnce(async () => Promise.reject(new Error('503')));
+      await expect(a.sync()).rejects.toThrow('503');
+      expect(await filesIn(backup)).toHaveLength(18);
+      expect((await a.sync()).held).toHaveLength(12);
+    });
+
+    it('stays a question when vault.json vanishes from the backup', async () => {
+      await inSync(30);
+      await markInBackup(...range(0, 12));
+      expect((await a.sync()).held).toHaveLength(12);
+      await backup.removeEntry('vault.json');
+      const result = await a.sync();
+      expect(result.held).toHaveLength(12);
+      expect((await indexOf(a.dir)).deleted).toEqual([]);
+      expect(backup.hasFile('vault.json')).toBe(true);
+    });
+  });
+
+  it('a backup folder that is gone takes its counts, holds and answers with it', async () => {
+    await inSync(40);
+    await a.delete(...range(0, 6));
+    await a.sync();
+    await a.delete(...range(6, 12));
+    expect((await a.sync()).heldOutgoing).toHaveLength(6);
+    a.engine.approveDeletions(['d30']);
+    a.manifest.bringBack = [{ id: 'd31', deletedAt: 'x' }];
+    backup = new InMemoryDirectoryHandle('backup');
+    expect((await a.sync()).heldOutgoing).toEqual([]);
+    for (const key of ['recentDeletions', 'approvedDeletions', 'heldDeletions', 'bringBack']) {
+      expect(a.manifest).not.toHaveProperty(key);
+    }
   });
 
   describe('deletions in portions', () => {
@@ -769,6 +988,37 @@ describe('BackupEngine in runs nobody started', () => {
       expect(first.pushed.filter((p) => second.pushed.includes(p))).toEqual([]);
       expect([...first.pushed, ...second.pushed].sort()).toEqual([...paths(range(10, 15)), 'manifest.enc']);
       expect(first.pushed).toHaveLength(2);
+    });
+
+    it('before the index leaves every deletion to the next run', async () => {
+      await inSync(30);
+      await b.delete('d0', 'd1', 'd2');
+      await b.sync();
+      await a.delete('d3', 'd4', 'd5');
+      const stop = new AbortController();
+      await a.sync({ signal: stop.signal }, ({ done }) => done === 1 && stop.abort());
+      expect(await filesIn(a.dir)).toHaveLength(27);
+      expect(await filesIn(backup)).toHaveLength(27);
+      await a.sync();
+      expect(await filesIn(a.dir)).toEqual(range(6, 30).sort());
+      expect(await filesIn(backup)).toEqual(range(6, 30).sort());
+    });
+
+    it('between two deletions leaves the rest to the next run', async () => {
+      await inSync(30);
+      await a.delete('d0', 'd1', 'd2');
+      const stop = new AbortController();
+      const docs = await docsOf(backup);
+      const removeEntry = docs.removeEntry.bind(docs);
+      vi.spyOn(docs, 'removeEntry').mockImplementation(async (name) => {
+        await removeEntry(name);
+        stop.abort();
+      });
+      expect((await a.sync({ signal: stop.signal })).aborted).toBe(true);
+      expect(await filesIn(backup)).toHaveLength(29);
+      expect(a.manifest.recentDeletions).toEqual([{ at: now, count: 1, side: 'outgoing' }]);
+      await a.sync();
+      expect(await filesIn(backup)).toHaveLength(27);
     });
 
     it('before the start, nothing is even listed', async () => {

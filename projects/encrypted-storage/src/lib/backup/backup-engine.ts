@@ -159,6 +159,17 @@ function addApproved(manifest: BackupManifest, ids: readonly string[]): void {
   manifest.approvedDeletions = [...new Set([...(manifest.approvedDeletions ?? []), ...ids])];
 }
 
+/**
+ * Merging the document index would take more documents off this device's list
+ * than may go without a question.
+ */
+class MassDeletionInIndexError extends Error {
+  constructor(readonly ids: string[]) {
+    super(`The backup's index marks ${ids.length} more documents as deleted`);
+    this.name = 'MassDeletionInIndexError';
+  }
+}
+
 /** A deletion this run found and carries out at its end. */
 interface PendingDeletion {
   path: string;
@@ -243,6 +254,12 @@ export class BackupEngine {
 
   /** This run's folder under {@link VAULT_TRASH_DIR}. */
   #trashStamp = '';
+  /** What the backup's index marked as deleted when this run looked. */
+  #deletedThere: ReadonlySet<string> = new Set();
+  /** How many files the vault had when this run started. */
+  #vaultFiles = 0;
+  /** Set when this run may not bring the index up to date after all. */
+  #indexHeld = false;
   /** Deletions this run found, left for its end. */
   #deletions: PendingDeletion[] = [];
   /** The documents this run keeps although the backup had lost them, by the user's choice. */
@@ -291,8 +308,12 @@ export class BackupEngine {
     const stopped = () => (result.aborted ||= !!opts.signal?.aborted);
     this.deletionsCounted = false;
     this.#deletions = [];
+    this.#indexHeld = false;
     if (stopped()) return result;
 
+    // Before the listing, which can take long for a cloud: whatever is marked
+    // later was deleted during this run.
+    const deletedBefore = opts.only ? new Set<string>() : await this.#deletedHere();
     const [primaryFiles, backupFiles] = await Promise.all([
       this.#walkDirectory(this.primaryDir, ''),
       this.#walkDirectory(this.backupDir, ''),
@@ -327,7 +348,7 @@ export class BackupEngine {
         ...Object.keys(this.manifest.files),
       ])].filter(path => !isExcludedFromBackup(path)).sort((a, b) => rank(a) - rank(b));
 
-      const { answered, holding, deletedBefore } = await this.#planDeletions(
+      const { answered, holding } = await this.#planDeletions(
         allPaths, primaryMap, backupMap, opts, result,
       );
 
@@ -435,6 +456,10 @@ export class BackupEngine {
         await this.#repairFromBackup(path, primaryMap.get(path)!, backupMap.get(path), e, result);
         return true;
       }
+      if (e instanceof MassDeletionInIndexError) {
+        this.#holdIndex(e, result);
+        return true;
+      }
       console.error(`[BackupEngine] Error backing up "${path}":`, e);
       // Not a failure of the run: the backup's copy is one this device must not touch.
       if (e instanceof UnreadableBackupCopyError || e instanceof DescriptorRejectedError) {
@@ -525,11 +550,14 @@ export class BackupEngine {
     if (known && primaryMap.has(VAULT_DESCRIPTOR) && !backupMap.has(VAULT_DESCRIPTOR)) {
       console.warn('[BackupEngine] Backup no longer holds the vault — starting over with a clean push.');
       this.manifest.files = {};
-      // These speak of the folder that is gone.
-      delete this.manifest.recentDeletions;
-      delete this.manifest.approvedDeletions;
-      delete this.manifest.heldDeletions;
-      delete this.manifest.bringBack;
+      // These speak of the folder that is gone. When its index is still there it is
+      // not: then taking away vault.json must not take a question back with it.
+      if (!backupMap.has(DOCUMENT_INDEX)) {
+        delete this.manifest.recentDeletions;
+        delete this.manifest.approvedDeletions;
+        delete this.manifest.heldDeletions;
+        delete this.manifest.bringBack;
+      }
     }
   }
 
@@ -551,7 +579,7 @@ export class BackupEngine {
     backupMap: Map<string, FileSnapshot>,
     opts: SyncRunOptions,
     result: BackupResult,
-  ): Promise<{ answered: boolean; holding: boolean; deletedBefore: ReadonlySet<string> }> {
+  ): Promise<{ answered: boolean; holding: boolean }> {
     const now = Date.now();
     const recent = this.manifest.recentDeletions?.filter(
       (r) => r.at <= now && r.at > now - RECENT_DELETIONS_MS,
@@ -561,6 +589,8 @@ export class BackupEngine {
 
     const { deleted, mine, theirs } = await this.#readDeletions(paths, primaryMap, backupMap);
     this.#deleted = deleted;
+    this.#deletedThere = new Set(theirs?.keys());
+    this.#vaultFiles = paths.filter((p) => primaryMap.has(p)).length;
 
     const answeredOut = this.#answerOutgoing(opts.outgoingDeletion, mine);
     const answeredIn = this.#answerIncoming(opts.massDeletion);
@@ -569,7 +599,7 @@ export class BackupEngine {
 
     // Marked as deleted in the backup's index while it is still listed here: once
     // the index is merged the document is off the list, whether its file has gone
-    // from the backup yet or not.
+    // from the backup yet or not, and whether this device ever synced it or not.
     const leavesList = (path: string) => {
       const id = deletionId(path);
       return !!theirs?.has(id) && !mine?.has(id) && !!this.#deleted?.has(id);
@@ -581,10 +611,9 @@ export class BackupEngine {
       return paths.filter(
         (p) =>
           here.has(p) &&
-          !!this.manifest.files[p] &&
           !approved.has(deletionId(p)) &&
           this.#wasDeleted(p) &&
-          (!there.has(p) || (side === 'incoming' && leavesList(p))),
+          ((!!this.manifest.files[p] && !there.has(p)) || (side === 'incoming' && leavesList(p))),
       );
     };
 
@@ -594,7 +623,7 @@ export class BackupEngine {
     const unasked = opts.massDeletion && opts.massDeletion !== 'hold' && !this.manifest.heldDeletions?.incoming;
     if (unasked) {
       const ids = candidates('incoming').map(deletionId);
-      if (isMassDeletion(ids.length + this.#recentCount('incoming'), this.#vaultFiles(paths, primaryMap))) {
+      if (isMassDeletion(ids.length + this.#recentCount('incoming'), this.#vaultFiles)) {
         answeredAll = this.#answerIncoming(opts.massDeletion, ids);
         if (opts.massDeletion === 'keep') for (const id of ids) this.#kept.add(id);
       }
@@ -612,8 +641,7 @@ export class BackupEngine {
       this.#setHeld(side, held ? found.map(deletionId) : []);
       return held ? found : [];
     };
-    const vaultFiles = this.#vaultFiles(paths, primaryMap);
-    result.held = hold('incoming', (count, recentCount) => isMassDeletion(count, vaultFiles + recentCount));
+    result.held = hold('incoming', (count, recentCount) => isMassDeletion(count, this.#vaultFiles + recentCount));
     const unfetched = (this.manifest.heldDeletions?.outgoing ?? []).filter((id) => this.#bringingBack.has(id));
     result.heldOutgoing = hold('outgoing', (count) => count >= MASS_DELETION_MIN_FILES);
     const holding = result.held.length > 0 || result.heldOutgoing.length > 0;
@@ -623,11 +651,63 @@ export class BackupEngine {
       result.heldOutgoing.push(...unfetched.map(pathOfDeletion));
     }
 
-    return { answered: answeredOut || answeredIn || answeredAll, holding, deletedBefore: new Set(mine?.keys()) };
+    return { answered: answeredOut || answeredIn || answeredAll, holding };
   }
 
-  #vaultFiles(paths: string[], primaryMap: Map<string, FileSnapshot>): number {
-    return paths.filter((p) => primaryMap.has(p)).length;
+  /** What the vault's own index marks as deleted now, for a destination deletions are carried to. */
+  async #deletedHere(): Promise<Set<string>> {
+    if (this.protectPrimary || this.protectBackup || !this.merger?.canMerge(DOCUMENT_INDEX)) return new Set();
+    const index = await this.#snapshot(this.primaryDir, DOCUMENT_INDEX);
+    return new Set((await this.#deletionsIn(index ?? undefined))?.keys());
+  }
+
+  /**
+   * Called with the two states of the vault's index right before the later one is
+   * written: lets the documents go that it takes off the list, or throws
+   * {@link MassDeletionInIndexError} when those are too many.
+   *
+   * The run asked about deletions when it started, but the backup's index is
+   * downloaded again for the merge, and another device may have marked more in it
+   * by then. Here is also where they are counted. Their files can stay in the
+   * backup for long, or for ever, and many small portions would pass unseen.
+   */
+  async #admitDeletions(before: ArrayBuffer, after: ArrayBuffer): Promise<void> {
+    if (!this.#deleted || this.protectPrimary) return;
+    const marked = await this.#marksIn(before);
+    // A list that cannot be read shows nothing that could be taken off it.
+    if (!marked) return;
+    const approved = new Set(this.manifest.approvedDeletions);
+    const leaving: string[] = [];
+    for (const id of (await this.#marksIn(after))?.keys() ?? []) {
+      if (marked.has(id) || approved.has(id)) continue;
+      if ((await this.#snapshot(this.primaryDir, pathOfDeletion(id)))?.size) leaving.push(id);
+    }
+    if (!leaving.length) return;
+
+    const others = this.#deletions
+      .filter((d) => d.side === 'incoming')
+      .map((d) => deletionId(d.path))
+      .filter((id) => !approved.has(id) && !leaving.includes(id));
+    const recentCount = this.#recentCount('incoming');
+    const unseen = leaving.some((id) => !this.#deletedThere.has(id));
+    if (unseen && isMassDeletion(leaving.length + others.length + recentCount, this.#vaultFiles + recentCount)) {
+      throw new MassDeletionInIndexError([...leaving, ...others]);
+    }
+    // Counted now, so not again when their files go.
+    addApproved(this.manifest, leaving);
+    this.#noteRecent('incoming', leaving.length);
+  }
+
+  /** Leaves the index and every deletion to a later run, and asks about these documents. */
+  #holdIndex(e: MassDeletionInIndexError, result: BackupResult): void {
+    this.#indexHeld = true;
+    this.#setHeld('incoming', e.ids);
+    result.held.push(...e.ids.map(pathOfDeletion));
+  }
+
+  #noteRecent(side: DeletionSide, count: number): void {
+    if (!count) return;
+    this.manifest.recentDeletions = [...(this.manifest.recentDeletions ?? []), { at: Date.now(), count, side }];
   }
 
   #recentCount(side: DeletionSide): number {
@@ -779,24 +859,25 @@ export class BackupEngine {
     result: BackupResult,
   ): Promise<boolean> {
     if (!this.#deleted || this.protectPrimary || this.protectBackup) return false;
-    const index = await this.#snapshot(this.primaryDir, DOCUMENT_INDEX);
-    const now = await this.#deletionsIn(index ?? undefined);
+    const now = await this.#deletedHere();
     const approved = new Set(this.manifest.approvedDeletions);
-    const since = [...(now?.keys() ?? [])].filter((id) => {
+    const found = this.#deletions
+      .filter((d) => d.side === 'outgoing')
+      .map((d) => deletionId(d.path))
+      .filter((id) => !approved.has(id));
+    const since = [...now].filter((id) => {
       const path = pathOfDeletion(id);
       return (
         !deletedBefore.has(id) &&
         !approved.has(id) &&
-        !this.#deleted!.has(id) &&
+        !found.includes(id) &&
+        // The backup's index says so already.
+        !this.#deletedThere.has(id) &&
         !this.#bringingBack.has(id) &&
         (backupMap.has(path) || result.pushed.includes(path))
       );
     });
     if (!since.length) return false;
-    const found = this.#deletions
-      .filter((d) => d.side === 'outgoing')
-      .map((d) => deletionId(d.path))
-      .filter((id) => !approved.has(id));
     const count = found.length + since.length + this.#recentCount('outgoing');
     if (count < MASS_DELETION_MIN_FILES) return false;
     const ids = [...found, ...since];
@@ -811,6 +892,7 @@ export class BackupEngine {
     if (!this.#deleted) return true;
     return (
       indexes.includes(DOCUMENT_INDEX) &&
+      !this.#indexHeld &&
       ![result.errors, result.rejected, result.damaged].some((paths) => paths.includes(DOCUMENT_INDEX))
     );
   }
@@ -860,14 +942,8 @@ export class BackupEngine {
       if (!this.manifest.approvedDeletions?.includes(id)) counts[side]++;
     }
 
-    const at = Date.now();
-    for (const side of ['incoming', 'outgoing'] as const) {
-      if (!counts[side]) continue;
-      this.manifest.recentDeletions = [
-        ...(this.manifest.recentDeletions ?? []),
-        { at, count: counts[side], side },
-      ];
-    }
+    this.#noteRecent('incoming', counts.incoming);
+    this.#noteRecent('outgoing', counts.outgoing);
 
     // Done, or no longer needed. One confirmed during this run may not be in the
     // index yet, so it is left for the next.
@@ -910,7 +986,9 @@ export class BackupEngine {
     const theirsNeeded = changed || paths.some(oneSided);
 
     const mine = await this.#deletionsIn(primary);
-    const theirs = theirsNeeded ? await this.#deletionsIn(backup) : null;
+    // A download that fails ends the run, as a listing that fails does: a
+    // deletion would read as a loss, and the file would be put back.
+    const theirs = theirsNeeded && backup ? await this.#marksIn(await backup.getData()) : null;
     const deleted = theirsNeeded ? new Set([...(mine?.keys() ?? []), ...(theirs?.keys() ?? [])]) : new Set<string>();
     // A document marked by one copy only may have been brought back in the other,
     // later than it was deleted. The merge knows.
@@ -959,9 +1037,19 @@ export class BackupEngine {
    * missing or cannot be read.
    */
   async #deletionsIn(index: FileSnapshot | undefined): Promise<Map<string, string> | null> {
-    if (!index || !this.merger?.deletedDocuments) return null;
+    if (!index) return null;
     try {
-      const data = await index.getData();
+      return await this.#marksIn(await index.getData());
+    } catch (e) {
+      console.warn('[BackupEngine] An index could not be read; its deletions are not carried over:', e);
+      return null;
+    }
+  }
+
+  /** The documents the index `data` marks as deleted, with the time. Null when it does not open. */
+  async #marksIn(data: ArrayBuffer): Promise<Map<string, string> | null> {
+    if (!this.merger?.deletedDocuments) return null;
+    try {
       if (this.merger.deletionTimes) return await this.merger.deletionTimes(data);
       return new Map([...(await this.merger.deletedDocuments(data))].map((id) => [id, '']));
     } catch (e) {
@@ -1405,6 +1493,7 @@ export class BackupEngine {
         : await this.merger!.merge(path, primaryData, backupData);
       const [mergedHash, primaryHash] = await Promise.all([sha256Hex(merged), sha256Hex(primaryData)]);
       const differs = mergedHash !== primaryHash;
+      if (differs && path === DOCUMENT_INDEX) await this.#admitDeletions(primaryData, merged);
       const written =
         differs && !this.protectPrimary ? await this.#writeFile(this.primaryDir, path, merged, true) : primary;
       return { merged, mergedHash, differs, written };
@@ -1566,7 +1655,11 @@ export class BackupEngine {
     const written = !isIndex
       ? await this.#writeFile(this.primaryDir, path, data, !!primary)
       : await this.#locked(async () => {
-          const current = this.protectBackup ? null : await this.#snapshot(this.primaryDir, path);
+          const here = await this.#snapshot(this.primaryDir, path);
+          const current = this.protectBackup ? null : here;
+          if (here?.size && !current && path === DOCUMENT_INDEX) {
+            await this.#admitDeletions(await here.getData(), data);
+          }
           return current?.size ? null : this.#writeFile(this.primaryDir, path, data, !!primary);
         });
     if (!written) {
@@ -1836,6 +1929,10 @@ export class BackupEngine {
       };
       result.pulled.push(path);
     } catch (e) {
+      if (e instanceof MassDeletionInIndexError) {
+        this.#holdIndex(e, result);
+        return;
+      }
       console.error(`[BackupEngine] Could not repair "${path}" from the backup:`, e);
       result.errors.push(path);
     }
