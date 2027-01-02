@@ -6,11 +6,15 @@ import {
   BackupManifest,
   BackupProgress,
   BackupResult,
+  DeletionSide,
   DriftReason,
   DriftSide,
   FileInfo,
+  MASS_DELETION_MIN_FILES,
   MAX_DRIFT_ITEMS,
   MassDeletionChoice,
+  RECENT_DELETIONS_MS,
+  RunSize,
   SyncRunOptions,
   TRASH_RETENTION_MS,
   VAULT_TRASH_DIR,
@@ -55,6 +59,11 @@ export interface FileMerger {
    * index says so. Without it, every missing file does.
    */
   deletedDocuments?(manifestData: ArrayBuffer): Promise<Set<string>>;
+  /**
+   * `deletedAt` by document id, for the deleted entries of `manifest.enc`. Tells a
+   * document that was deleted again from one the user asked to have back.
+   */
+  deletionTimes?(manifestData: ArrayBuffer): Promise<Map<string, string>>;
   /** Whether the backup's copy of an index lists something the vault's does not. */
   lacksEntries?(path: string, primaryData: ArrayBuffer, backupData: ArrayBuffer): Promise<boolean>;
   /**
@@ -131,9 +140,36 @@ class UnreadableBackupCopyError extends Error {
 }
 
 /**
+ * What a document is called in the manifest's lists of deletions: its id. Any
+ * other file, which only an engine without an index ever takes for deleted,
+ * goes by its path behind a slash, which no id contains.
+ */
+function deletionId(path: string): string {
+  return DOCUMENT.exec(path)?.[1] ?? `/${path}`;
+}
+
+/** The path {@link deletionId} made `id` from. */
+function pathOfDeletion(id: string): string {
+  return id.startsWith('/') ? id.slice(1) : `docs/${id}.enc`;
+}
+
+/** Notes that the user confirmed deleting these documents. */
+function addApproved(manifest: BackupManifest, ids: readonly string[]): void {
+  if (!ids.length) return;
+  manifest.approvedDeletions = [...new Set([...(manifest.approvedDeletions ?? []), ...ids])];
+}
+
+/** A deletion this run found and carries out at its end. */
+interface PendingDeletion {
+  path: string;
+  side: DeletionSide;
+}
+
+/**
  * The order a run handles paths in: `vault.json`, then the documents, then the
  * indexes. An upload that is interrupted then never leaves a file behind that
  * the backup's own key cannot open, or an index listing documents it lacks.
+ * Deletions follow after all of them; see `BackupEngine.#carryOutDeletions`.
  */
 function rank(path: string): number {
   if (path === VAULT_DESCRIPTOR) return 0;
@@ -207,14 +243,32 @@ export class BackupEngine {
 
   /** This run's folder under {@link VAULT_TRASH_DIR}. */
   #trashStamp = '';
-  /** What this run does with deletions found in the backup. */
-  #deletionChoice: MassDeletionChoice = 'apply';
-  /** The documents this run kept although the backup had lost them, by the user's choice. */
+  /** Deletions this run found, left for its end. */
+  #deletions: PendingDeletion[] = [];
+  /** The documents this run keeps although the backup had lost them, by the user's choice. */
   #kept = new Set<string>();
+  /** The documents deleted here that this run brings back, by the user's choice. */
+  #bringingBack = new Set<string>();
+  /**
+   * The manifest as it was before this run, until it is clear that the run may
+   * go on. What a run that changes nothing leaves behind.
+   */
+  #before: BackupManifest | null = null;
+
+  /**
+   * Whether the last run got far enough to know which deletions wait for the
+   * user. One that was stopped earlier says nothing about them.
+   */
+  deletionsCounted = false;
 
   /**
    * Runs a full backup cycle and returns the result. `onProgress` is called once
    * the listing is known and again after each path is reconciled.
+   *
+   * In this order: `vault.json`, the files to copy, the indexes, the deletions.
+   * The index is what proves a deletion. A file that goes ahead of it is taken
+   * for lost by the other devices, so deletions are last, and wait for the next
+   * run when this one does not get the index done.
    */
   async sync(
     onProgress?: (progress: BackupProgress) => void,
@@ -230,104 +284,206 @@ export class BackupEngine {
       rejected: [],
       damaged: [],
       held: [],
+      heldOutgoing: [],
+      exceeded: null,
+      aborted: false,
     };
+    const stopped = () => (result.aborted ||= !!opts.signal?.aborted);
+    this.deletionsCounted = false;
+    this.#deletions = [];
+    if (stopped()) return result;
 
     const [primaryFiles, backupFiles] = await Promise.all([
       this.#walkDirectory(this.primaryDir, ''),
       this.#walkDirectory(this.backupDir, ''),
     ]);
+    if (stopped()) return result;
 
     const primaryMap = new Map(primaryFiles.map(f => [f.path, f]));
     const backupMap = new Map(backupFiles.map(f => [f.path, f]));
-
-    this.#pruneExcludedFromManifest();
-    this.#forgetBackupWithoutVault(primaryMap, backupMap);
-
-    this.#trashStamp = String(Date.now());
-    if (!this.protectPrimary) await this.#purgeTrash();
-
-    // Manifest paths join the walk. A path both sides have since lost is
-    // reachable from neither map, so without this its entry survives every run
-    // — and `inspect()` counts it as pending on *both* sides, which is a
-    // permanent "2 not backed up" that no amount of syncing can clear.
-    const allPaths = [...new Set([
-      ...primaryMap.keys(),
-      ...backupMap.keys(),
-      ...Object.keys(this.manifest.files),
-    ])].filter(path => !isExcludedFromBackup(path)).sort((a, b) => rank(a) - rank(b));
-
     this.#backupFiles = backupMap;
-    this.#deleted = await this.#readDeletions(allPaths, primaryMap, backupMap);
-    // Documents an earlier run kept whose entries did not get back into the index then.
-    this.#kept = await this.#stillKept(primaryMap, backupMap);
+    this.#trashStamp = String(Date.now());
 
-    // Deletions made in the backup, counted before any is applied. Too many at
-    // once is what an emptied, swapped or vandalised backup folder looks like,
-    // not what a person deleting documents does, so those wait for the user.
-    const remoteDeletions = this.protectPrimary
-      ? 0
-      : allPaths.filter(
-          p => primaryMap.has(p) && !backupMap.has(p) && this.manifest.files[p] && this.#wasDeleted(p),
-        ).length;
-    const vaultFiles = allPaths.filter(p => primaryMap.has(p)).length;
-    this.#deletionChoice = isMassDeletion(remoteDeletions, vaultFiles)
-      ? (opts.massDeletion ?? 'hold')
-      : 'apply';
+    this.#before = structuredClone(this.manifest);
+    try {
+      this.#pruneExcludedFromManifest();
+      this.#forgetBackupWithoutVault(primaryMap, backupMap);
 
-    // Documents the user keeps come back in the index as well; see `#syncFile`'s
-    // start. Noted and stored before the first upload: once the files are back,
-    // nothing but this note tells the next run that the index is wrong.
-    if (this.#deletionChoice === 'keep') {
-      for (const path of allPaths) {
-        const doc = DOCUMENT.exec(path);
-        if (doc && primaryMap.has(path) && !backupMap.has(path) && this.manifest.files[path]) {
-          this.#kept.add(doc[1]);
-        }
+      if (opts.only === 'descriptor') {
+        this.#before = null;
+        onProgress?.({ done: 0, total: 1 });
+        await this.#reconcile(VAULT_DESCRIPTOR, primaryMap, backupMap, result);
+        onProgress?.({ done: 1, total: 1 });
+        return result;
       }
-    }
-    if (this.#kept.size) this.manifest.revive = [...this.#kept];
-    else delete this.manifest.revive;
-    if (this.#deletionChoice === 'keep') await this.#storeAnswer();
 
-    const total = allPaths.length;
-    let done = 0;
-    onProgress?.({ done, total });
+      // Manifest paths join the walk. A path both sides have since lost is
+      // reachable from neither map, so without this its entry survives every run
+      // — and `inspect()` counts it as pending on *both* sides, which is a
+      // permanent "2 not backed up" that no amount of syncing can clear.
+      const allPaths = [...new Set([
+        ...primaryMap.keys(),
+        ...backupMap.keys(),
+        ...Object.keys(this.manifest.files),
+      ])].filter(path => !isExcludedFromBackup(path)).sort((a, b) => rank(a) - rank(b));
 
-    for (const path of allPaths) {
-      try {
-        await this.#syncFile(path, primaryMap.get(path), backupMap.get(path), result);
-      } catch (e) {
-        if (e instanceof UnfitForBackupError) {
-          await this.#repairFromBackup(path, primaryMap.get(path)!, backupMap.get(path), e, result);
-        } else {
-          console.error(`[BackupEngine] Error backing up "${path}":`, e);
-          // Not a failure of the run: the backup's copy is one this device must not touch.
-          if (e instanceof UnreadableBackupCopyError || e instanceof DescriptorRejectedError) {
-            result.rejected.push(path);
-          } else result.errors.push(path);
-          // The files after it may be under a key that the backup's vault.json does not
-          // hold, because the vault's did not arrive or the two cannot be merged.
-          if (
-            e instanceof DescriptorNotWrittenError ||
-            e instanceof DescriptorRejectedError ||
-            e instanceof VaultKeyMismatchError
-          ) {
-            break;
-          }
-        }
+      const { answered, holding, deletedBefore } = await this.#planDeletions(
+        allPaths, primaryMap, backupMap, opts, result,
+      );
+
+      const size = this.#estimate(allPaths, primaryMap, backupMap);
+      if (opts.limit && (size.files > opts.limit.files || size.bytes > opts.limit.bytes)) {
+        result.held = [];
+        result.heldOutgoing = [];
+        result.exceeded = size;
+        return result;
       }
-      onProgress?.({ done: ++done, total });
-    }
+      if (stopped()) {
+        result.held = [];
+        result.heldOutgoing = [];
+        return result;
+      }
+      this.#before = null;
+      this.deletionsCounted = true;
+      const approvedBefore = new Set(this.manifest.approvedDeletions);
+      // Before the first file is touched: once the files are back, nothing but
+      // this note tells the next run that the index is wrong.
+      if (answered) await this.#storeAnswer();
+      if (!this.protectPrimary) await this.#purgeTrash();
 
-    // Only a clean run counts as "synced": a run that failed on some paths
-    // left them unbacked-up, and stamping it would show a fresh backup that
-    // is not one. Rejected and held paths are left unreconciled the same way,
-    // and a run that replaced a differing copy in the backup has that to report.
-    const unsettled = [result.errors, result.rejected, result.damaged, result.held, result.conflicts];
-    if (unsettled.every(paths => !paths.length)) {
-      this.manifest.lastSyncedAt = new Date().toISOString();
+      const total = allPaths.length;
+      let done = 0;
+      onProgress?.({ done, total });
+      /** Reconciles these paths one after another; false when the run ends with them. */
+      const handle = async (paths: string[]): Promise<boolean> => {
+        for (const path of paths) {
+          if (stopped()) return false;
+          if (!(await this.#reconcile(path, primaryMap, backupMap, result))) return false;
+          onProgress?.({ done: ++done, total });
+        }
+        return !stopped();
+      };
+
+      const indexes = allPaths.filter(path => rank(path) === 2);
+      const complete =
+        (await handle(allPaths.filter(path => rank(path) < 2))) &&
+        // While deletions wait for the user, so do the indexes. An index is what
+        // marks those documents as deleted, and carrying it over now would take
+        // them off a list before the user has answered. And no deletion goes
+        // ahead of the index, whichever way it goes.
+        !holding &&
+        !(await this.#deletedMeanwhile(deletedBefore, backupMap, result)) &&
+        (await handle(indexes));
+      if (complete && this.#indexIsReconciled(indexes, result)) {
+        await this.#carryOutDeletions(primaryMap, backupMap, approvedBefore, result, stopped);
+      }
+      this.#settleBringBack(result);
+      // Held indexes were passed over.
+      if (!result.aborted && done < total) onProgress?.({ done: total, total });
+
+      // Only a clean run counts as "synced": a run that failed on some paths
+      // left them unbacked-up, and stamping it would show a fresh backup that
+      // is not one. Rejected and held paths are left unreconciled the same way,
+      // and a run that replaced a differing copy in the backup has that to report.
+      const unsettled = [
+        result.errors, result.rejected, result.damaged, result.held, result.heldOutgoing, result.conflicts,
+      ];
+      if (!result.aborted && unsettled.every(paths => !paths.length)) {
+        this.manifest.lastSyncedAt = new Date().toISOString();
+      }
+      return result;
+    } finally {
+      if (this.#before) this.manifest = this.#before;
+      this.#before = null;
     }
-    return result;
+  }
+
+  /**
+   * The user confirmed deleting these documents, so their deletion is carried
+   * to the backup without a question. A run that is going sees them too. Returns
+   * the manifest to store now.
+   */
+  approveDeletions(documentIds: readonly string[]): BackupManifest {
+    for (const manifest of [this.manifest, this.#before]) {
+      if (manifest) addApproved(manifest, documentIds);
+    }
+    // Until a run is clear to go on, what it has in hand is not to be kept.
+    return this.#before ?? this.manifest;
+  }
+
+  /** Goes on with `manifest`, as another run of the same destination left it. Not during a run. */
+  useManifest(manifest: BackupManifest): void {
+    this.manifest = manifest;
+  }
+
+  /**
+   * Brings one path to the same state on both sides and records what happened.
+   * Returns false when nothing may follow it: the files after it may be under a
+   * key that the backup's `vault.json` does not hold, because the vault's did not
+   * arrive or the two cannot be merged.
+   */
+  async #reconcile(
+    path: string,
+    primaryMap: Map<string, FileSnapshot>,
+    backupMap: Map<string, FileSnapshot>,
+    result: BackupResult,
+  ): Promise<boolean> {
+    try {
+      await this.#syncFile(path, primaryMap.get(path), backupMap.get(path), result);
+    } catch (e) {
+      if (e instanceof UnfitForBackupError) {
+        await this.#repairFromBackup(path, primaryMap.get(path)!, backupMap.get(path), e, result);
+        return true;
+      }
+      console.error(`[BackupEngine] Error backing up "${path}":`, e);
+      // Not a failure of the run: the backup's copy is one this device must not touch.
+      if (e instanceof UnreadableBackupCopyError || e instanceof DescriptorRejectedError) {
+        result.rejected.push(path);
+      } else result.errors.push(path);
+      return !(
+        e instanceof DescriptorNotWrittenError ||
+        e instanceof DescriptorRejectedError ||
+        e instanceof VaultKeyMismatchError
+      );
+    }
+    return true;
+  }
+
+  /**
+   * How much the run is going to copy, from size and time alone: knowing it
+   * exactly would take downloading the files. Deletions are not counted, nor is
+   * a file that this destination's direction never copies.
+   */
+  #estimate(
+    paths: string[],
+    primaryMap: Map<string, FileSnapshot>,
+    backupMap: Map<string, FileSnapshot>,
+  ): RunSize {
+    const size: RunSize = { files: 0, bytes: 0 };
+    for (const path of paths) {
+      const primary = primaryMap.get(path);
+      const backup = backupMap.get(path);
+      const base = this.manifest.files[path];
+      let bytes: number | null = null;
+      if (primary && backup) {
+        const mine = !this.#isUnchanged(primary, base, 'primary');
+        const theirs = !this.#isUnchanged(backup, base, 'backup');
+        if (this.protectPrimary) bytes = mine || theirs ? primary.size : null;
+        else if (this.protectBackup) bytes = theirs ? backup.size : null;
+        else if (mine && theirs) bytes = Math.max(primary.size, backup.size);
+        else if (mine || theirs) bytes = mine ? primary.size : backup.size;
+      } else if (primary) {
+        const deleted = !this.protectPrimary && !!base && this.#wasDeleted(path);
+        if (!this.protectBackup && !deleted) bytes = primary.size;
+      } else if (backup) {
+        const deleted = !this.protectBackup && !!base && this.#wasDeleted(path);
+        if (!this.protectPrimary && !deleted) bytes = backup.size;
+      }
+      if (bytes === null) continue;
+      size.files++;
+      size.bytes += bytes;
+    }
+    return size;
   }
 
   /**
@@ -369,13 +525,367 @@ export class BackupEngine {
     if (known && primaryMap.has(VAULT_DESCRIPTOR) && !backupMap.has(VAULT_DESCRIPTOR)) {
       console.warn('[BackupEngine] Backup no longer holds the vault — starting over with a clean push.');
       this.manifest.files = {};
+      // These speak of the folder that is gone.
+      delete this.manifest.recentDeletions;
+      delete this.manifest.approvedDeletions;
+      delete this.manifest.heldDeletions;
+      delete this.manifest.bringBack;
     }
   }
 
   /**
-   * The documents either side's index marks as deleted. Null when this engine
-   * has no way to read an index. Read only when some document is missing from
-   * one side, since the backup's index may have to be downloaded for it.
+   * Finds out which deletions this run is about to carry over, takes in the
+   * user's answers, and decides whether the rest may go or wait.
+   *
+   * Too many at once is what an emptied, swapped or vandalised folder looks
+   * like, not what a person deleting documents does. Deletions carried over in
+   * the last 24 hours count as well: frequent runs would otherwise split a large
+   * deletion into portions that are each small enough. And a hold stays until it
+   * is answered, or the 24 hours would end it while the question is on screen.
+   *
+   * Changes the manifest, but nothing else.
+   */
+  async #planDeletions(
+    paths: string[],
+    primaryMap: Map<string, FileSnapshot>,
+    backupMap: Map<string, FileSnapshot>,
+    opts: SyncRunOptions,
+    result: BackupResult,
+  ): Promise<{ answered: boolean; holding: boolean; deletedBefore: ReadonlySet<string> }> {
+    const now = Date.now();
+    const recent = this.manifest.recentDeletions?.filter(
+      (r) => r.at <= now && r.at > now - RECENT_DELETIONS_MS,
+    );
+    if (recent?.length) this.manifest.recentDeletions = recent;
+    else delete this.manifest.recentDeletions;
+
+    const { deleted, mine, theirs } = await this.#readDeletions(paths, primaryMap, backupMap);
+    this.#deleted = deleted;
+
+    const answeredOut = this.#answerOutgoing(opts.outgoingDeletion, mine);
+    const answeredIn = this.#answerIncoming(opts.massDeletion);
+    this.#kept = await this.#stillKept(primaryMap, backupMap);
+    await this.#checkBringBack(primaryMap, backupMap, mine);
+
+    // Marked as deleted in the backup's index while it is still listed here: once
+    // the index is merged the document is off the list, whether its file has gone
+    // from the backup yet or not.
+    const leavesList = (path: string) => {
+      const id = deletionId(path);
+      return !!theirs?.has(id) && !mine?.has(id) && !!this.#deleted?.has(id);
+    };
+    const candidates = (side: DeletionSide): string[] => {
+      if (side === 'incoming' ? this.protectPrimary : this.protectPrimary || this.protectBackup) return [];
+      const [here, there] = side === 'incoming' ? [primaryMap, backupMap] : [backupMap, primaryMap];
+      const approved = new Set(this.manifest.approvedDeletions);
+      return paths.filter(
+        (p) =>
+          here.has(p) &&
+          !!this.manifest.files[p] &&
+          !approved.has(deletionId(p)) &&
+          this.#wasDeleted(p) &&
+          (!there.has(p) || (side === 'incoming' && leavesList(p))),
+      );
+    };
+
+    // An app that answers without ever having been told of a hold, as it could
+    // before holds were recorded, means whatever there is.
+    let answeredAll = false;
+    const unasked = opts.massDeletion && opts.massDeletion !== 'hold' && !this.manifest.heldDeletions?.incoming;
+    if (unasked) {
+      const ids = candidates('incoming').map(deletionId);
+      if (isMassDeletion(ids.length + this.#recentCount('incoming'), this.#vaultFiles(paths, primaryMap))) {
+        answeredAll = this.#answerIncoming(opts.massDeletion, ids);
+        if (opts.massDeletion === 'keep') for (const id of ids) this.#kept.add(id);
+      }
+    }
+    if (this.#kept.size) this.manifest.revive = [...this.#kept];
+    else delete this.manifest.revive;
+
+    const hold = (side: DeletionSide, tooMany: (count: number, recent: number) => boolean): string[] => {
+      const found = candidates(side);
+      const asked = new Set(this.manifest.heldDeletions?.[side]);
+      const recentCount = this.#recentCount(side);
+      const held =
+        found.length > 0 &&
+        (found.some((p) => asked.has(deletionId(p))) || tooMany(found.length + recentCount, recentCount));
+      this.#setHeld(side, held ? found.map(deletionId) : []);
+      return held ? found : [];
+    };
+    const vaultFiles = this.#vaultFiles(paths, primaryMap);
+    result.held = hold('incoming', (count, recentCount) => isMassDeletion(count, vaultFiles + recentCount));
+    const unfetched = (this.manifest.heldDeletions?.outgoing ?? []).filter((id) => this.#bringingBack.has(id));
+    result.heldOutgoing = hold('outgoing', (count) => count >= MASS_DELETION_MIN_FILES);
+    const holding = result.held.length > 0 || result.heldOutgoing.length > 0;
+    // Still on offer to be given up, but no reason to hold anything.
+    if (unfetched.length) {
+      this.#setHeld('outgoing', [...(this.manifest.heldDeletions?.outgoing ?? []), ...unfetched]);
+      result.heldOutgoing.push(...unfetched.map(pathOfDeletion));
+    }
+
+    return { answered: answeredOut || answeredIn || answeredAll, holding, deletedBefore: new Set(mine?.keys()) };
+  }
+
+  #vaultFiles(paths: string[], primaryMap: Map<string, FileSnapshot>): number {
+    return paths.filter((p) => primaryMap.has(p)).length;
+  }
+
+  #recentCount(side: DeletionSide): number {
+    return (this.manifest.recentDeletions ?? [])
+      .filter((r) => r.side === side)
+      .reduce((sum, r) => sum + r.count, 0);
+  }
+
+  #forgetRecent(side: DeletionSide): void {
+    const rest = (this.manifest.recentDeletions ?? []).filter((r) => r.side !== side);
+    if (rest.length) this.manifest.recentDeletions = rest;
+    else delete this.manifest.recentDeletions;
+  }
+
+  /** Notes what the user is asked about. A direction nobody was ever asked about stays out. */
+  #setHeld(side: DeletionSide, ids: string[]): void {
+    if (!ids.length && !this.manifest.heldDeletions?.[side]) return;
+    this.manifest.heldDeletions = { ...this.manifest.heldDeletions, [side]: ids };
+  }
+
+  /**
+   * Takes in the answer about deletions made in the backup. It applies to the
+   * documents the user was asked about, `ids`, and to none that came later.
+   */
+  #answerIncoming(
+    choice: MassDeletionChoice | undefined,
+    ids: string[] = this.manifest.heldDeletions?.incoming ?? [],
+  ): boolean {
+    if (!choice || choice === 'hold' || !ids.length) return false;
+    if (choice === 'apply') {
+      addApproved(this.manifest, ids);
+      this.#dropRevive(ids);
+    } else {
+      this.#dropApproved((id) => ids.includes(id));
+      this.manifest.revive = [...new Set([...(this.manifest.revive ?? []), ...ids])];
+    }
+    this.#setHeld('incoming', []);
+    this.#forgetRecent('incoming');
+    return true;
+  }
+
+  /** The same for deletions made in the vault. `mine` is what its index marks as deleted. */
+  #answerOutgoing(choice: MassDeletionChoice | undefined, mine: Map<string, string> | null): boolean {
+    const ids = this.manifest.heldDeletions?.outgoing ?? [];
+    if (!choice || choice === 'hold' || !ids.length) return false;
+    this.#dropBringBack((id) => ids.includes(id));
+    if (choice === 'apply') {
+      addApproved(this.manifest, ids);
+    } else {
+      this.#dropApproved((id) => ids.includes(id));
+      this.manifest.bringBack = [
+        ...(this.manifest.bringBack ?? []),
+        ...ids.map((id) => ({ id, deletedAt: mine?.get(id) ?? '' })),
+      ];
+    }
+    this.#setHeld('outgoing', []);
+    this.#forgetRecent('outgoing');
+    return true;
+  }
+
+  #dropRevive(ids: string[]): void {
+    const rest = (this.manifest.revive ?? []).filter((id) => !ids.includes(id));
+    if (rest.length) this.manifest.revive = rest;
+    else delete this.manifest.revive;
+  }
+
+  #dropApproved(drop: (id: string) => boolean): void {
+    const rest = (this.manifest.approvedDeletions ?? []).filter((id) => !drop(id));
+    if (rest.length) this.manifest.approvedDeletions = rest;
+    else delete this.manifest.approvedDeletions;
+  }
+
+  #dropBringBack(drop: (id: string) => boolean): void {
+    const rest = (this.manifest.bringBack ?? []).filter(({ id }) => !drop(id));
+    if (rest.length) this.manifest.bringBack = rest;
+    else delete this.manifest.bringBack;
+    this.#bringingBack = new Set(rest.map(({ id }) => id));
+  }
+
+  /**
+   * Which of the documents the user wanted back are still to come. Not one that
+   * was deleted again since, that is listed again already, or whose file is
+   * nowhere any more.
+   */
+  async #checkBringBack(
+    primaryMap: Map<string, FileSnapshot>,
+    backupMap: Map<string, FileSnapshot>,
+    mine: Map<string, string> | null,
+  ): Promise<void> {
+    if (!this.manifest.bringBack) {
+      this.#bringingBack = new Set();
+      return;
+    }
+    const times = mine ?? (await this.#deletionsIn(primaryMap.get(DOCUMENT_INDEX)));
+    const seen = new Map(this.manifest.bringBack.map(({ id, deletedAt }) => [id, deletedAt]));
+    this.#dropBringBack((id) => {
+      const path = pathOfDeletion(id);
+      if (!primaryMap.has(path) && !backupMap.has(path)) return true;
+      // Only an index that could be read says anything.
+      return !!times && times.get(id) !== seen.get(id);
+    });
+  }
+
+  /** The documents that come back in the index now: those whose file is there. */
+  async #revivable(): Promise<Set<string>> {
+    const ids = new Set(this.#kept);
+    for (const id of this.#bringingBack) {
+      if ((await this.#snapshot(this.primaryDir, pathOfDeletion(id)))?.size) ids.add(id);
+    }
+    return ids;
+  }
+
+  /**
+   * Offers the documents that could not be brought back for an answer again, so
+   * the user can give them up. They are tried again in every run until then.
+   */
+  #settleBringBack(result: BackupResult): void {
+    if (!this.merger?.mergeReviving) {
+      // Nothing to bring back in an index: having the file again is all there is.
+      if (!result.aborted) delete this.manifest.revive;
+      this.#dropBringBack((id) => result.pulled.includes(pathOfDeletion(id)));
+    }
+    const failed = new Set([...result.rejected, ...result.errors]);
+    const held = new Set(this.manifest.heldDeletions?.outgoing);
+    for (const id of [...held]) {
+      const path = pathOfDeletion(id);
+      if (!result.pulled.includes(path)) continue;
+      held.delete(id);
+      result.heldOutgoing = result.heldOutgoing.filter((p) => p !== path);
+    }
+    for (const id of this.#bringingBack) {
+      const path = pathOfDeletion(id);
+      if (!failed.has(path) || held.has(id)) continue;
+      held.add(id);
+      result.heldOutgoing.push(path);
+    }
+    this.#setHeld('outgoing', [...held]);
+  }
+
+  /**
+   * Looks at the vault's index once more before it is uploaded. A run can take
+   * long, and documents the user deleted during it would leave the backup's list
+   * with it unasked. When there are too many, they are held, and the index with
+   * them. Returns whether they are.
+   */
+  async #deletedMeanwhile(
+    deletedBefore: ReadonlySet<string>,
+    backupMap: Map<string, FileSnapshot>,
+    result: BackupResult,
+  ): Promise<boolean> {
+    if (!this.#deleted || this.protectPrimary || this.protectBackup) return false;
+    const index = await this.#snapshot(this.primaryDir, DOCUMENT_INDEX);
+    const now = await this.#deletionsIn(index ?? undefined);
+    const approved = new Set(this.manifest.approvedDeletions);
+    const since = [...(now?.keys() ?? [])].filter((id) => {
+      const path = pathOfDeletion(id);
+      return (
+        !deletedBefore.has(id) &&
+        !approved.has(id) &&
+        !this.#deleted!.has(id) &&
+        !this.#bringingBack.has(id) &&
+        (backupMap.has(path) || result.pushed.includes(path))
+      );
+    });
+    if (!since.length) return false;
+    const found = this.#deletions
+      .filter((d) => d.side === 'outgoing')
+      .map((d) => deletionId(d.path))
+      .filter((id) => !approved.has(id));
+    const count = found.length + since.length + this.#recentCount('outgoing');
+    if (count < MASS_DELETION_MIN_FILES) return false;
+    const ids = [...found, ...since];
+    this.#setHeld('outgoing', [...new Set([...(this.manifest.heldDeletions?.outgoing ?? []), ...ids])]);
+    result.heldOutgoing.push(...ids.map(pathOfDeletion));
+    return true;
+  }
+
+  /** Whether both sides have the same document index now, as far as this run could bring it about. */
+  #indexIsReconciled(indexes: string[], result: BackupResult): boolean {
+    // Nothing but the missing file itself tells this engine about a deletion.
+    if (!this.#deleted) return true;
+    return (
+      indexes.includes(DOCUMENT_INDEX) &&
+      ![result.errors, result.rejected, result.damaged].some((paths) => paths.includes(DOCUMENT_INDEX))
+    );
+  }
+
+  /**
+   * Carries out the deletions this run found, after everything else.
+   *
+   * Goes by the index as it is now: another device may have brought one of the
+   * documents back since the run started.
+   */
+  async #carryOutDeletions(
+    primaryMap: Map<string, FileSnapshot>,
+    backupMap: Map<string, FileSnapshot>,
+    approvedBefore: ReadonlySet<string>,
+    result: BackupResult,
+    stopped: () => boolean,
+  ): Promise<void> {
+    const index = this.#deleted && (await this.#snapshot(this.primaryDir, DOCUMENT_INDEX));
+    const marked = this.#deleted && (await this.#deletionsIn(index ?? undefined));
+    // An index that cannot be read proves nothing.
+    if (this.#deleted && !marked) return;
+
+    const carried = new Set<string>();
+    const counts: Record<DeletionSide, number> = { incoming: 0, outgoing: 0 };
+    for (const { path, side } of this.#deletions) {
+      if (stopped()) break;
+      const id = deletionId(path);
+      if (marked && !marked.has(id)) continue;
+      try {
+        if (side === 'outgoing') {
+          // Back in the vault by now.
+          if (await this.#snapshot(this.primaryDir, path)) continue;
+          await this.#deleteFile(this.backupDir, path);
+          result.pushed.push(path);
+        } else {
+          await this.#trashFromPrimary(path, primaryMap.get(path)!);
+          result.pulled.push(path);
+          result.trashed.push(path);
+        }
+      } catch (e) {
+        console.error(`[BackupEngine] Error deleting "${path}":`, e);
+        result.errors.push(path);
+        continue;
+      }
+      delete this.manifest.files[path];
+      carried.add(id);
+      if (!this.manifest.approvedDeletions?.includes(id)) counts[side]++;
+    }
+
+    const at = Date.now();
+    for (const side of ['incoming', 'outgoing'] as const) {
+      if (!counts[side]) continue;
+      this.manifest.recentDeletions = [
+        ...(this.manifest.recentDeletions ?? []),
+        { at, count: counts[side], side },
+      ];
+    }
+
+    // Done, or no longer needed. One confirmed during this run may not be in the
+    // index yet, so it is left for the next.
+    this.#dropApproved((id) => {
+      if (carried.has(id)) return true;
+      if (!approvedBefore.has(id)) return false;
+      const path = pathOfDeletion(id);
+      const gone = !primaryMap.has(path) && !backupMap.has(path) && !result.pushed.includes(path);
+      return gone || (!!marked && !marked.has(id));
+    });
+  }
+
+  /**
+   * The documents that are deleted once both copies of the index are merged
+   * (`deleted`), and what each copy marks on its own. `deleted` is null when this
+   * engine has no way to read an index. Read only when some document is missing
+   * from one side or the backup's index has changed, since it may have to be
+   * downloaded for it.
    *
    * An index that is there but cannot be read counts as marking nothing, so
    * documents are kept, not removed.
@@ -384,16 +894,37 @@ export class BackupEngine {
     paths: string[],
     primaryMap: Map<string, FileSnapshot>,
     backupMap: Map<string, FileSnapshot>,
-  ): Promise<Set<string> | null> {
-    if (!this.merger?.deletedDocuments || !this.merger.canMerge(DOCUMENT_INDEX)) return null;
-    const deleted = new Set<string>();
+  ): Promise<{
+    deleted: Set<string> | null;
+    mine: Map<string, string> | null;
+    theirs: Map<string, string> | null;
+  }> {
+    if (!this.merger?.deletedDocuments || !this.merger.canMerge(DOCUMENT_INDEX)) {
+      return { deleted: null, mine: null, theirs: null };
+    }
+    const [primary, backup] = [primaryMap.get(DOCUMENT_INDEX), backupMap.get(DOCUMENT_INDEX)];
     const oneSided = (p: string) =>
       DOCUMENT.test(p) && !!this.manifest.files[p] && primaryMap.has(p) !== backupMap.has(p);
-    if (!paths.some(oneSided)) return deleted;
-    for (const index of [primaryMap.get(DOCUMENT_INDEX), backupMap.get(DOCUMENT_INDEX)]) {
-      for (const id of await this.#deletionsIn(index)) deleted.add(id);
+    const changed =
+      !this.protectPrimary && !!backup && !this.#isUnchanged(backup, this.manifest.files[DOCUMENT_INDEX], 'backup');
+    const theirsNeeded = changed || paths.some(oneSided);
+
+    const mine = await this.#deletionsIn(primary);
+    const theirs = theirsNeeded ? await this.#deletionsIn(backup) : null;
+    const deleted = theirsNeeded ? new Set([...(mine?.keys() ?? []), ...(theirs?.keys() ?? [])]) : new Set<string>();
+    // A document marked by one copy only may have been brought back in the other,
+    // later than it was deleted. The merge knows.
+    const differ = mine && theirs && [...deleted].some((id) => mine.has(id) !== theirs.has(id));
+    if (differ) {
+      try {
+        const merged = await this.merger.merge(DOCUMENT_INDEX, await primary!.getData(), await backup!.getData());
+        const marked = await this.merger.deletedDocuments(merged);
+        return { deleted: marked, mine, theirs };
+      } catch (e) {
+        console.warn('[BackupEngine] The indexes could not be merged to compare their deletions:', e);
+      }
     }
-    return deleted;
+    return { deleted, mine, theirs };
   }
 
   /**
@@ -410,32 +941,36 @@ export class BackupEngine {
     backupMap: Map<string, FileSnapshot>,
   ): Promise<Set<string>> {
     const kept = new Set<string>();
-    let deletedHere: Set<string> | null = null;
+    let deletedHere: Map<string, string> | null = null;
     for (const id of this.manifest.revive ?? []) {
-      const path = `docs/${id}.enc`;
+      const path = pathOfDeletion(id);
       if (!primaryMap.has(path)) {
         if (!backupMap.has(path)) continue;
-        deletedHere ??= await this.#deletionsIn(primaryMap.get(DOCUMENT_INDEX));
+        deletedHere ??= (await this.#deletionsIn(primaryMap.get(DOCUMENT_INDEX))) ?? new Map();
         if (deletedHere.has(id)) continue;
       }
       kept.add(id);
-      this.#deleted?.delete(id);
     }
     return kept;
   }
 
-  /** The documents `index` marks as deleted: none when it is missing or cannot be read. */
-  async #deletionsIn(index: FileSnapshot | undefined): Promise<Set<string>> {
-    if (!index || !this.merger?.deletedDocuments) return new Set();
+  /**
+   * The documents `index` marks as deleted, with the time. Null when it is
+   * missing or cannot be read.
+   */
+  async #deletionsIn(index: FileSnapshot | undefined): Promise<Map<string, string> | null> {
+    if (!index || !this.merger?.deletedDocuments) return null;
     try {
-      return await this.merger.deletedDocuments(await index.getData());
+      const data = await index.getData();
+      if (this.merger.deletionTimes) return await this.merger.deletionTimes(data);
+      return new Map([...(await this.merger.deletedDocuments(data))].map((id) => [id, '']));
     } catch (e) {
       console.warn('[BackupEngine] An index could not be read; its deletions are not carried over:', e);
-      return new Set();
+      return null;
     }
   }
 
-  /** Best effort: a device that cannot store it still puts the documents back in this run. */
+  /** Best effort: a device that cannot store it still acts on it in this run. */
   async #storeAnswer(): Promise<void> {
     try {
       await this.storeManifest?.(this.manifest);
@@ -451,16 +986,17 @@ export class BackupEngine {
    * leaves a tombstone in the index, so one without it went missing some other
    * way: a virus scanner, a disk fault, an older copy of the folder put back.
    * Nothing else in a vault is deleted through an index, so any other file that
-   * is missing was lost as well.
+   * is missing was lost as well. And what the user decided to keep or to bring
+   * back is not deleted, whatever an index still says.
    *
    * An engine that cannot read an index has nothing to go by, and takes every
    * missing file for a deleted one.
    */
   #wasDeleted(path: string): boolean {
     if (this.merger?.canMerge(path)) return false;
-    if (!this.#deleted) return true;
-    const doc = DOCUMENT.exec(path);
-    return !!doc && this.#deleted.has(doc[1]);
+    const id = deletionId(path);
+    if (this.#kept.has(id) || this.#bringingBack.has(id)) return false;
+    return !this.#deleted || this.#deleted.has(id);
   }
 
   /** Returns the current backup manifest (for persistence). */
@@ -612,32 +1148,28 @@ export class BackupEngine {
       return;
     }
 
-    const isIndex = path !== VAULT_DESCRIPTOR && !!this.merger?.canMerge(path);
-
-    // While deletions wait for the user, so do the indexes. The backup's index
-    // is what marks those documents as deleted, and merging it now would take
-    // them off the list before the user has answered.
-    if (isIndex && this.#deletionChoice === 'hold') return;
-
-    // The user kept documents that the backup's index marks as deleted. They
-    // come back in both copies of the index, also when the two are identical.
+    // The user kept documents that an index marks as deleted. They come back in
+    // both copies of the index, also when the two are identical.
     if (
       path === DOCUMENT_INDEX &&
-      this.#kept.size &&
       this.merger?.mergeReviving &&
       primary?.size &&
       backup?.size &&
       !this.protectBackup
     ) {
-      const remote = await backup.getData();
-      if (!(await this.#verifies(path, remote))) {
-        result.rejected.push(path);
+      const reviving = await this.#revivable();
+      if (reviving.size) {
+        const remote = await backup.getData();
+        if (!(await this.#verifies(path, remote))) {
+          result.rejected.push(path);
+          return;
+        }
+        await this.#mergeFile(path, primary, backup, remote, result, reviving);
+        // Both copies of the index have them back now.
+        delete this.manifest.revive;
+        this.#dropBringBack((id) => reviving.has(id));
         return;
       }
-      await this.#mergeFile(path, primary, backup, remote, result, this.#kept);
-      // Both copies of the index have them back now.
-      delete this.manifest.revive;
-      return;
     }
 
     const primaryHash = primary ? await this.#hashIfChanged(primary, base, 'primary') : null;
@@ -746,39 +1278,26 @@ export class BackupEngine {
         else await this.#applyRemote(path, undefined, backup, backupHash, result);
         return;
       }
-      await this.#deleteFromBackup(path);
-      delete this.manifest.files[path];
-      result.pushed.push(path);
+      this.#deletions.push({ path, side: 'outgoing' });
       return;
     }
 
     // Deleted on backup (was in base, now missing remotely)
     if (primary && !backup && baseHash) {
-      if (this.protectPrimary || this.#deletionChoice === 'keep') {
+      if (this.protectPrimary) {
         // The backup is missing a file the vault still has — e.g. the user
-        // reconnected a different or empty folder, or chose to keep the
-        // vault's copies of a mass deletion. Never delete from the vault;
+        // reconnected a different or empty folder. Never delete from the vault;
         // re-push to restore the backup copy.
         await this.#restoreBackupCopy(path, primary, primaryHash, false, result);
         return;
       }
       if (!this.#wasDeleted(path)) {
-        // Lost over there, not deleted: put it back, whatever the user said
-        // about the deletions. They were asked about those an index proves. A
-        // reader, who cannot put it back, keeps theirs, and the path stays pending.
+        // Lost over there, not deleted, or kept by the user: put it back. A
+        // reader, who cannot, keeps theirs, and the path stays pending.
         if (!this.protectBackup) await this.#restoreBackupCopy(path, primary, primaryHash, false, result);
         return;
       }
-      if (this.#deletionChoice === 'hold') {
-        // Left exactly as it is: base kept, so the next run (or the user's
-        // answer) finds the same deletion again.
-        result.held.push(path);
-        return;
-      }
-      await this.#trashFromPrimary(path, primary);
-      delete this.manifest.files[path];
-      result.pulled.push(path);
-      result.trashed.push(path);
+      this.#deletions.push({ path, side: 'incoming' });
       return;
     }
 
@@ -1320,10 +1839,6 @@ export class BackupEngine {
       console.error(`[BackupEngine] Could not repair "${path}" from the backup:`, e);
       result.errors.push(path);
     }
-  }
-
-  async #deleteFromBackup(path: string): Promise<void> {
-    await this.#deleteFile(this.backupDir, path);
   }
 
   /**

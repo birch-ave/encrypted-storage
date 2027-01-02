@@ -340,6 +340,23 @@ describe('ManifestMerger', () => {
   // file that has already been deleted everywhere.
 
   describe('manifest.enc deletions', () => {
+    it('are listed with the time each was made', async () => {
+      const data = await encryptJson({
+        version: 2,
+        items: [
+          { id: 'a', updatedAt: '2024-01-01' },
+          { id: 'b', updatedAt: '2024-02-01', deletedAt: '2024-02-01' },
+          { id: 'c', updatedAt: '2024-04-01', deletedAt: '2024-03-01' },
+        ],
+      });
+      expect(await merger.deletionTimes(data)).toEqual(new Map([['b', '2024-02-01'], ['c', '2024-03-01']]));
+      expect(await merger.deletedDocuments(data)).toEqual(new Set(['b', 'c']));
+    });
+
+    it('are none in an index without a list', async () => {
+      expect((await merger.deletionTimes(await encryptJson({ version: 2 }))).size).toBe(0);
+    });
+
     it('keeps a tombstone even when the other side still lists the item', async () => {
       const primary = await encryptJson({
         version: 2,

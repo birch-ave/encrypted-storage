@@ -1,9 +1,9 @@
 import { TestBed } from '@angular/core/testing';
 import { vi } from 'vitest';
-import { BackupService } from './backup.service';
+import { BackupService, type SyncOptions } from './backup.service';
 import { BackupEngine } from './backup-engine';
 import { copyBackupIntoVault } from './restore-copy';
-import { STALE_AFTER_MS } from './backup.types';
+import { STALE_AFTER_MS, type BackupManifest, type BackupResult, type SyncRunOptions } from './backup.types';
 
 /** Mirrors CLOCK_TICK_MS in backup.service.ts. */
 const CLOCK_TICK_MS = 60_000;
@@ -820,6 +820,9 @@ describe('BackupService', () => {
           trashed: [],
           rejected: [], damaged: [],
           held: [],
+          heldOutgoing: [],
+          exceeded: null,
+          aborted: false,
         };
       });
       return { sync, release };
@@ -831,18 +834,22 @@ describe('BackupService', () => {
 
     afterEach(() => vi.restoreAllMocks());
 
-    it('two concurrent runBackup calls run the engine once and share its answer', async () => {
+    it('a call during a run waits and then does its own, shared by those that ask for the same', async () => {
       await service.initialize(asHandle(primary), VAULT_ID, [cloud()]);
       const { sync, release } = gateEngine();
 
       const first = service.runBackup();
       await flush();
       const second = service.runBackup();
+      const third = service.runBackup();
+      const answer = service.resolveHeldDeletions('google', 'keep');
       await flush();
+      expect(sync).toHaveBeenCalledTimes(1);
       release();
 
-      expect(await Promise.all([first, second])).toEqual([true, true]);
-      expect(sync).toHaveBeenCalledTimes(1);
+      expect(await Promise.all([first, second, third, answer])).toEqual([true, true, true, true]);
+      expect(sync).toHaveBeenCalledTimes(3);
+      expect(sync.mock.calls[2][1]).toMatchObject({ massDeletion: 'keep' });
     });
 
     it('offline then online during a run does not let a second run start', async () => {
@@ -866,10 +873,6 @@ describe('BackupService', () => {
 
       release();
       await Promise.all([first, second]);
-      expect(sync).toHaveBeenCalledTimes(1);
-
-      // Once it is over, the next run is a run of its own.
-      await service.runBackup();
       expect(sync).toHaveBeenCalledTimes(2);
     });
 
@@ -922,6 +925,8 @@ describe('BackupService', () => {
         rejected: [],
         damaged: [],
         held: 12,
+        heldOutgoing: 0,
+        exceeded: null,
         conflicts: [],
       });
       expect(service.needsAttention()).toBe(true);
@@ -952,6 +957,8 @@ describe('BackupService', () => {
         rejected: [],
         damaged: [],
         held: 0,
+        heldOutgoing: 0,
+        exceeded: null,
         conflicts: [],
       });
       expect(service.needsAttention()).toBe(false);
@@ -1007,6 +1014,391 @@ describe('BackupService', () => {
       await service.runBackup();
 
       expect(run).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('runs nobody started', () => {
+    const asHandle = (d: InMemoryDirectoryHandle) => d as unknown as FileSystemDirectoryHandle;
+    const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+    const KEY = `backup-manifest-${VAULT_ID}-fake`;
+    const empty = (): BackupResult => ({
+      pushed: [], pulled: [], merged: [], conflicts: [], errors: [], trashed: [], rejected: [], damaged: [],
+      held: [], heldOutgoing: [], exceeded: null, aborted: false,
+    });
+    const start = (types: string[] = ['fake'], opts: SyncOptions = {}) =>
+      service.initialize(asHandle(primary), VAULT_ID, types.map(t => backup(t)), opts);
+    const stored = (key = KEY) => persistence.store.get(key) as BackupManifest;
+
+    beforeEach(() => {
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      // Like IndexedDB: what is stored does not change with the object it came from.
+      persistence.set = async (key, value) => void persistence.store.set(key, structuredClone(value));
+      persistence.get = async <T>(key: string) => structuredClone(persistence.store.get(key)) as T | undefined;
+      primary.addFile('vault.json', '{}');
+      primary.addFile('a.enc', 'a');
+    });
+    afterEach(() => vi.restoreAllMocks());
+
+    /** Answers every engine run with `next()`, or fails it. */
+    const answer = (next: () => Partial<BackupResult> | Error) =>
+      vi.spyOn(BackupEngine.prototype, 'sync').mockImplementation(async function (this: BackupEngine) {
+        const result = next();
+        if (result instanceof Error) throw result;
+        this.deletionsCounted = !result.exceeded;
+        return { ...empty(), ...result };
+      });
+
+    /** The next engine run does not end before `release()`. */
+    function slowRun() {
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => (release = resolve));
+      const sync = BackupEngine.prototype.sync;
+      let first = true;
+      const spy = vi.spyOn(BackupEngine.prototype, 'sync').mockImplementation(async function (this: BackupEngine, p, o) {
+        const held = first;
+        first = false;
+        const result = await sync.call(this, p, held ? { ...o, signal: undefined } : o);
+        if (held) await gate;
+        return result;
+      });
+      return { release, spy };
+    }
+
+    describe('over the limit', () => {
+      it('says how much waits, next to what the run before reported', async () => {
+        await start();
+        answer(() => ({ rejected: ['x.enc'] }));
+        await service.runBackup();
+        vi.restoreAllMocks();
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+        await service.runBackup('fake', { limit: { files: 0, bytes: 0 } });
+
+        expect(service.syncReports()['fake']).toMatchObject({
+          rejected: ['x.enc'],
+          exceeded: { files: 2, bytes: 3 },
+        });
+        expect(backupDir.hasFile('a.enc')).toBe(false);
+      });
+
+      it('is no fault, and the last backup stays as old as it is', async () => {
+        await start();
+        await service.runBackup();
+        const { lastSynced } = service.providerStates()[0];
+        const manifest = structuredClone(stored());
+        primary.addFile('b.enc', 'b');
+        await service.runBackup('fake', { limit: { files: 0, bytes: 0 } });
+        expect(service.providerStates()[0]).toMatchObject({ status: 'idle', lastSynced });
+        expect(service.needsAttention()).toBe(false);
+        expect(stored()).toEqual(manifest);
+
+        await service.runBackup();
+        expect(service.syncReports()['fake']).toBeUndefined();
+      });
+    });
+
+    it('deletions made here that wait need attention, and are answered by direction', async () => {
+      await start();
+      const sync = answer(() => ({ heldOutgoing: ['docs/a.enc', 'docs/b.enc'] }));
+      await service.runBackup();
+      expect(service.syncReports()['fake']).toMatchObject({ held: 0, heldOutgoing: 2, exceeded: null });
+      expect(service.needsAttention()).toBe(true);
+      expect(service.providerStates()[0].lastSynced).toBeNull();
+
+      await service.resolveHeldDeletions('fake', 'apply', 'outgoing');
+      expect(sync.mock.calls.at(-1)![1]).toMatchObject({ outgoingDeletion: 'apply' });
+      expect(sync.mock.calls.at(-1)![1]!.massDeletion).toBeUndefined();
+      await service.resolveHeldDeletions('fake', 'keep');
+      expect(sync.mock.calls.at(-1)![1]).toMatchObject({ massDeletion: 'keep' });
+    });
+
+    describe('stopping', () => {
+      it('leaves every destination idle, without an error and without a new date', async () => {
+        storage.register(new FakeStorageProvider('fake-2', new InMemoryDirectoryHandle('backup-2')));
+        await start(['fake', 'fake-2']);
+        const stop = new AbortController();
+        const { release } = slowRun();
+        const run = service.runBackup(undefined, { signal: stop.signal });
+        await flush();
+        expect(service.providerStates().map(s => s.status)).toEqual(['running', 'running']);
+        stop.abort();
+        release();
+        await run;
+        expect(service.providerStates().map(s => s.status)).toEqual(['idle', 'idle']);
+        expect(service.providerStates()[1].lastSynced).toBeNull();
+      });
+
+      it('before the start changes nothing at all', async () => {
+        await start();
+        service.setProviderStatus('fake', 'error');
+        const sync = answer(() => ({}));
+        const stop = new AbortController();
+        stop.abort();
+        expect(await service.runBackup('fake', { signal: stop.signal })).toBe(false);
+        expect(sync).not.toHaveBeenCalled();
+        expect(service.providerStates()[0].status).toBe('error');
+      });
+
+      it('keeps the report until the deletions are counted again', async () => {
+        await start();
+        answer(() => ({ held: ['docs/a.enc'] }));
+        await service.runBackup();
+        vi.spyOn(BackupEngine.prototype, 'sync').mockImplementation(async function (this: BackupEngine) {
+          this.deletionsCounted = false;
+          return { ...empty(), aborted: true };
+        });
+        await service.runBackup();
+        expect(service.syncReports()['fake'].held).toBe(1);
+
+        answer(() => ({ aborted: true, held: ['docs/a.enc', 'docs/b.enc'] }));
+        await service.runBackup();
+        expect(service.syncReports()['fake'].held).toBe(2);
+        expect(service.providerStates()[0].status).toBe('idle');
+      });
+    });
+
+    describe('only vault.json', () => {
+      it('leaves the report and the date alone', async () => {
+        await start();
+        await service.runBackup();
+        const { lastSynced } = service.providerStates()[0];
+        answer(() => ({ rejected: ['x.enc'] }));
+        await service.runBackup();
+        const report = service.syncReports()['fake'];
+        vi.restoreAllMocks();
+        primary.addFile('vault.json', '{"name":"new"}');
+        primary.addFile('b.enc', 'b');
+
+        await service.runBackup('fake', { only: 'descriptor' });
+
+        expect(await backupDir.readFile('vault.json')).toBe('{"name":"new"}');
+        expect(backupDir.hasFile('b.enc')).toBe(false);
+        expect(service.syncReports()['fake']).toBe(report);
+        expect(service.providerStates()[0]).toMatchObject({ status: 'idle', lastSynced });
+      });
+
+      it('ends in an error when it did not arrive', async () => {
+        await start();
+        backupDir.failWrites(new Error('full'));
+        await service.runBackup('fake', { only: 'descriptor' });
+        expect(service.providerStates()[0].status).toBe('error');
+      });
+    });
+
+    describe('indexUploads', () => {
+      it('goes up when an index or vault.json was uploaded, and not otherwise', async () => {
+        await start();
+        await service.runBackup(); // vault.json
+        expect(service.indexUploads()).toBe(1);
+        await service.runBackup(); // nothing
+        primary.addFile('b.enc', 'b');
+        await service.runBackup(); // a document
+        backupDir.addFile('c.enc', 'c');
+        await service.runBackup(); // a pull
+        expect(service.indexUploads()).toBe(1);
+        answer(() => ({ merged: ['manifest.enc'] }));
+        await service.runBackup();
+        answer(() => ({ pushed: ['assets.enc'] }));
+        await service.runBackup();
+        expect(service.indexUploads()).toBe(3);
+        answer(() => ({ pulled: ['manifest.enc'] }));
+        await service.runBackup();
+        expect(service.indexUploads()).toBe(3);
+      });
+    });
+
+    it('localChanges counts without a destination, and outlives a lock', async () => {
+      const before = service.localChanges();
+      service.scheduleFreshnessCheck();
+      service.stop();
+      expect(service.localChanges()).toBe(before + 1);
+    });
+
+    describe('without a connection', () => {
+      it.each<[string, () => Partial<BackupResult> | Error]>([
+        ['a file that failed', () => ({ errors: ['a.enc'] })],
+        ['a listing that failed', () => new Error('Failed to fetch')],
+      ])('%s is no error, and ends with the connection', async (_, outcome) => {
+        await start();
+        answer(() => {
+          setOnline(false);
+          window.dispatchEvent(new Event('offline'));
+          return outcome();
+        });
+        await service.runBackup();
+        expect(service.providerStates()[0].status).toBe('offline');
+        setOnline(true);
+        window.dispatchEvent(new Event('online'));
+        expect(service.providerStates()[0].status).toBe('idle');
+      });
+
+      it('a local folder that failed still is one', async () => {
+        storage.register(new FakeStorageProvider('local', backupDir));
+        await start(['local']);
+        setOnline(false);
+        answer(() => ({ errors: ['a.enc'] }));
+        await service.runBackup();
+        expect(service.providerStates()[0].status).toBe('error');
+      });
+    });
+
+    describe('confirmed deletions', () => {
+      it('are stored for every two-way destination, also one that waits for a sign-in', async () => {
+        storage.register(new FakeStorageProvider('local', new InMemoryDirectoryHandle('mirror')));
+        await start(['fake', 'local']);
+        await service.runBackup();
+        await service.seedManifest(VAULT_ID, 'google', {});
+        await service.initialize(asHandle(primary), VAULT_ID, [backup(), backup('local')], {}, ['google']);
+
+        await service.approveDeletions(['d1', 'd2']);
+
+        expect(stored().approvedDeletions).toEqual(['d1', 'd2']);
+        expect(stored(`backup-manifest-${VAULT_ID}-google`).approvedDeletions).toEqual(['d1', 'd2']);
+        expect(stored(`backup-manifest-${VAULT_ID}-local`).approvedDeletions).toBeUndefined();
+      });
+
+      it("do nothing in a reader's vault", async () => {
+        await start(['fake'], { readOnly: true });
+        await service.approveDeletions(['d1']);
+        expect(stored()).toBeUndefined();
+      });
+
+      it('do not fail the deletion when they cannot be stored', async () => {
+        await start();
+        persistence.set = async () => {
+          throw new Error('quota');
+        };
+        await expect(service.approveDeletions(['d1'])).resolves.toBeUndefined();
+      });
+    });
+
+    describe('a run that is still going', () => {
+      it('when its vault is locked and opened again: the next run waits and goes on from it', async () => {
+        await start();
+        const { release, spy } = slowRun();
+        const old = service.runBackup();
+        await flush();
+        service.stop();
+        await start();
+        const next = service.runBackup();
+        await flush();
+        await service.approveDeletions(['d1']);
+        expect(spy).toHaveBeenCalledTimes(1);
+        release();
+        await Promise.all([old, next]);
+
+        expect(spy).toHaveBeenCalledTimes(2);
+        const result = (await spy.mock.results[1].value) as BackupResult;
+        expect(result).toMatchObject({ pushed: [], conflicts: [] });
+        expect(Object.keys(stored().files).sort()).toEqual(['a.enc', 'vault.json']);
+      });
+
+      it('does not store over deletions the next session confirmed', async () => {
+        await start();
+        await service.runBackup();
+        const { release } = slowRun();
+        const old = service.runBackup();
+        await flush();
+        service.stop();
+        await start();
+        await service.approveDeletions(['d1']);
+        release();
+        await old;
+        expect(stored().approvedDeletions).toEqual(['d1']);
+      });
+
+      it('is given up after two minutes, and what it stores then is ignored', async () => {
+        await start();
+        await service.runBackup();
+        const { release, spy } = slowRun();
+        const old = service.runBackup();
+        await flush();
+        service.stop();
+        await start();
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        const next = service.runBackup();
+        await vi.advanceTimersByTimeAsync(119_000);
+        expect(spy).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(2_000);
+        vi.useRealTimers();
+        await next;
+        expect(spy).toHaveBeenCalledTimes(2);
+        primary.addFile('b.enc', 'b');
+        await service.runBackup();
+        release();
+        await old;
+        expect(Object.keys(stored().files)).toContain('b.enc');
+      });
+
+      it('a lock ends the wait for it at once', async () => {
+        await start();
+        const { release } = slowRun();
+        const old = service.runBackup();
+        await flush();
+        service.stop();
+        await start();
+        const next = service.runBackup();
+        await flush();
+        service.stop();
+        expect(await next).toBe(false);
+        release();
+        await old;
+      });
+
+      it('calls that wait resolve at once when the vault is locked', async () => {
+        await start();
+        const { release, spy } = slowRun();
+        const old = service.runBackup();
+        await flush();
+        const waiting = service.runBackup('fake', { massDeletion: 'keep' });
+        service.stop();
+        expect(await waiting).toBe(false);
+        release();
+        await old;
+        expect(spy).toHaveBeenCalledTimes(1);
+      });
+
+      it('calls that wait stay when the same vault is set up again, as after a key change', async () => {
+        await start();
+        const { release, spy } = slowRun();
+        const old = service.runBackup();
+        await flush();
+        const waiting = service.runBackup('fake', { massDeletion: 'keep' });
+        await start();
+        release();
+        await Promise.all([old, waiting]);
+        expect(spy).toHaveBeenCalledTimes(2);
+        expect(spy.mock.calls[1][1]).toMatchObject({ massDeletion: 'keep' });
+      });
+
+      it('when its destination is removed: nothing of it comes back', async () => {
+        await start();
+        const { release } = slowRun();
+        const old = service.runBackup();
+        await flush();
+        await service.removeEngine('fake');
+        release();
+        await old;
+        expect(stored()).toBeUndefined();
+        expect(service.providerStates()).toEqual([]);
+      });
+
+      it('when its destination is replaced: the new one starts from nothing', async () => {
+        await start();
+        await service.runBackup();
+        const { release, spy } = slowRun();
+        const old = service.runBackup();
+        await flush();
+        const signal = (spy.mock.calls[0][1] as SyncRunOptions).signal!;
+        await service.addEngine(asHandle(primary), VAULT_ID, backup(), { resetManifest: true });
+        expect(signal.aborted).toBe(true);
+        expect(stored()).toBeUndefined();
+        release();
+        await old;
+        expect(stored()).toBeUndefined();
+        expect(service.providerStates()[0]).toMatchObject({ status: 'idle', lastSynced: null });
+      });
     });
   });
 });

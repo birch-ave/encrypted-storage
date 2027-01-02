@@ -2,6 +2,39 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
+## 2.4.0 - unreleased
+
+Backup and sync, for apps that start runs by themselves:
+
+- `SyncRunOptions.limit`: a run that would copy more files or bytes changes nothing and
+  reports how much it is in `SyncReport.exceeded`.
+- `SyncRunOptions.signal` stops a run after the file it is copying. Locking the vault and
+  removing a destination do too. Before, such a run went on to its end.
+- `SyncRunOptions.only: 'descriptor'` uploads `vault.json` and nothing else, for an
+  invite or a revocation.
+- Ten or more documents deleted in the vault are held before they are deleted in the
+  backup: `SyncReport.heldOutgoing`, answered with `resolveHeldDeletions(type, choice,
+  'outgoing')`. Before, they went at once. **An app that does not show this question
+  should call `approveDeletions` for deletions the user confirmed**, or the indexes wait.
+- New `BackupService.approveDeletions(ids)`: deletions named before they are made are
+  carried over without a question.
+- Mass deletions are counted over 24 hours, in both directions, and stay held until they
+  are answered. An answer applies to the documents the user was asked about.
+- Deletions are carried out last in a run, and only when the index got through. Before,
+  a run cut short could leave files deleted that no index marked, and other devices
+  brought them back.
+- A document that the backup's index marks as deleted counts as an incoming deletion even
+  while its file is still there.
+- `runBackup` during another run waits and then runs. Before, it returned the run in
+  progress and dropped its own options.
+- The first run after a lock and an unlock waits for one of the same vault that is still
+  ending, up to two minutes.
+- New signals `BackupService.localChanges` and `indexUploads`.
+- A cloud run that fails while the device is offline ends as `offline`, not `error`.
+- Files pulled during a save show up once the save is done. Before, they stayed unseen
+  until the next reload.
+- A destination connected anew forgets the stored sync state of the one before it.
+
 ## 2.3.0 - 2026-12-31
 
 Folder vault:

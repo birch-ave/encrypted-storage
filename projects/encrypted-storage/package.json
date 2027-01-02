@@ -1,6 +1,6 @@
 {
   "name": "@birch-ave/encrypted-storage",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "description": "Client-side encrypted document vaults for Angular: storage, backup to the user's own cloud, and sharing",
   "keywords": [
     "angular",

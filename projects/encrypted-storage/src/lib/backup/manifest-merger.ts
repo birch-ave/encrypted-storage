@@ -133,9 +133,14 @@ export class ManifestMerger {
 
   /** The ids of the documents `manifest.enc` says were deleted, for the backup engine. */
   async deletedDocuments(manifestData: ArrayBuffer): Promise<Set<string>> {
+    return new Set((await this.deletionTimes(manifestData)).keys());
+  }
+
+  /** `deletedAt` of every document `manifest.enc` says was deleted, by id. */
+  async deletionTimes(manifestData: ArrayBuffer): Promise<Map<string, string>> {
     const { items } = await this.#decryptJson('manifest.enc', manifestData);
     const deleted = (Array.isArray(items) ? items : []).filter((i) => i?.deletedAt);
-    return new Set(deleted.map((i) => i.id));
+    return new Map(deleted.map((i) => [i.id, i.deletedAt]));
   }
 
   /**

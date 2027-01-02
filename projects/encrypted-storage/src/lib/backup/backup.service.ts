@@ -2,6 +2,7 @@ import { Injectable, Signal, signal, computed, inject } from '@angular/core';
 import { PersistenceService } from '@birch-ave/encrypted-storage/local-file-vault';
 import { StorageService } from '../storage/storage.service';
 import { VaultBackup } from '../vault.types';
+import { RunQueue, runKey } from '../run-queue';
 import { VaultWriteLock } from '../vault-write-lock';
 import { BackupEngine, FileMerger, FileVerifier } from './backup-engine';
 import {
@@ -10,9 +11,12 @@ import {
   BackupFreshness,
   BackupManifest,
   BackupProgress,
+  BackupResult,
   BackupStatus,
+  DeletionSide,
   FreshnessState,
   ProviderBackupState,
+  RunSize,
   needsNetwork,
   STALE_AFTER_MS,
   SyncRunOptions,
@@ -34,6 +38,16 @@ const CLOCK_TICK_MS = 60_000;
 const PROGRESS_THROTTLE_MS = 150;
 
 /**
+ * How long the first run after an unlock waits for one of the same vault that
+ * was still going when it was locked. Every request to a cloud has a time limit,
+ * so this is only for one that hangs all the same.
+ */
+const LEFTOVER_RUN_TIMEOUT_MS = 2 * 60_000;
+
+/** The files several devices write, each replacing what the other uploaded. */
+const SHARED_FILES = ['manifest.enc', 'assets.enc', 'vault.json'];
+
+/**
  * Where a vault's manifest for one provider is stored, keyed by the vault's
  * stable id (`vaultIdOf`). Never by its folder name: two vaults in folders of
  * the same name would share one manifest, and a path known only from the
@@ -52,8 +66,29 @@ function legacyManifestKey(folderName: string, providerType: string): string {
   return `sync-manifest-${folderName}-${providerType}`;
 }
 
+/** What ties an engine to this service, and lets the service let go of it. */
+interface EngineLink {
+  /** Stops the run the engine is in. */
+  abort: AbortController;
+  /** True once what the engine knows no longer counts: its manifest is not stored any more. */
+  retired: boolean;
+  /** Where its manifest is stored, and the vault it is for. */
+  key: string;
+  vaultId: string;
+}
+
+/** A run that was still going when its vault was closed or its engines were replaced. */
+interface LeftoverRun {
+  done: Promise<unknown>;
+  links: EngineLink[];
+}
+
 interface EngineEntry {
   engine: BackupEngine;
+  /** Missing, like the engine, for a destination that has none. */
+  link?: EngineLink;
+  /** Started with an empty manifest on purpose: no stored one may take its place. */
+  fresh?: boolean;
   providerType: string;
   status: BackupStatus;
   lastSynced: string | null;
@@ -95,11 +130,42 @@ export interface SyncReport {
   /** Deletions in the backup held back for the user (`resolveHeldDeletions`). */
   held: number;
   /**
+   * Deletions made in the vault held back for the user, and documents that could
+   * not be brought back yet (`resolveHeldDeletions` with `'outgoing'`).
+   */
+  heldOutgoing: number;
+  /**
+   * What the last run would have copied, when that was over its limit
+   * (`SyncRunOptions.limit`) and it changed nothing. The rest of the report is then
+   * still the one of the run before.
+   */
+  exceeded: RunSize | null;
+  /**
    * Files that differed on both sides and could not be merged, so the vault's
    * copy replaced the backup's. The replaced copy is in the vault's trash.
    */
   conflicts: string[];
 }
+
+/** `manifest` with these documents among those whose deletion the user confirmed. */
+function withApproved(manifest: BackupManifest, documentIds: readonly string[]): BackupManifest {
+  if (!documentIds.length) return manifest;
+  return {
+    ...manifest,
+    approvedDeletions: [...new Set([...(manifest.approvedDeletions ?? []), ...documentIds])],
+  };
+}
+
+/** The report of a run that had nothing to say. */
+const EMPTY_REPORT: SyncReport = {
+  trashed: 0,
+  rejected: [],
+  damaged: [],
+  held: 0,
+  heldOutgoing: 0,
+  exceeded: null,
+  conflicts: [],
+};
 
 @Injectable({ providedIn: 'root' })
 export class BackupService {
@@ -111,12 +177,22 @@ export class BackupService {
   /** Stable id of the open vault (`vaultIdOf`); what its manifests are keyed by. */
   #vaultId: string | null = null;
   /**
-   * The run in progress, if any. This — not an entry's displayed status — is
-   * what keeps two runs off the same engines and manifests: the online/offline
-   * handlers rewrite statuses while a run is going, so a 'running' entry can
-   * read 'offline' or 'idle' long before its engine is done.
+   * Keeps two runs off the same engines and manifests. An entry's displayed
+   * status could not: the online/offline handlers rewrite it while a run is
+   * going, so a 'running' entry can read 'offline' or 'idle' long before its
+   * engine is done. One queue per unlocked vault.
    */
+  #runs = new RunQueue<boolean>(false);
+  /** The run in progress for the open vault, if any. */
   #inFlight: Promise<boolean> | null = null;
+  /** By vault id. The next run of that vault waits for it; see `#awaitLeftover`. */
+  #leftovers = new Map<string, LeftoverRun>();
+  /** Aborted when the open vault is closed or opened again; ends a wait for a leftover run. */
+  #closing = new AbortController();
+  /** One at a time: whoever reads a stored manifest in order to write it back. */
+  #manifestWrites = new VaultWriteLock();
+  /** Every destination of the open vault, also one without an engine. */
+  #destinations = new Set<string>();
   /** True while engines are syncing; a freshness check stands down meanwhile. */
   #syncing = false;
   /**
@@ -185,8 +261,27 @@ export class BackupService {
 
   /** True when some destination's last run left a decision or a rejected file. */
   needsAttention: Signal<boolean> = computed(() =>
-    Object.values(this.#reports()).some(r => r.held > 0 || r.rejected.length > 0 || r.damaged.length > 0),
+    Object.values(this.#reports()).some(
+      r => r.held > 0 || r.heldOutgoing > 0 || r.rejected.length > 0 || r.damaged.length > 0,
+    ),
   );
+
+  #localChanges = signal(0);
+  /**
+   * Goes up by one with every change the app makes to the vault
+   * (`VaultService.notifyVaultMutated`), also without a destination. Not with what
+   * a run writes into it. Never reset: compare with an earlier value.
+   */
+  readonly localChanges: Signal<number> = this.#localChanges.asReadonly();
+
+  #indexUploads = signal(0);
+  /**
+   * Goes up by one when a run wrote `manifest.enc`, `assets.enc` or `vault.json` to
+   * a backup. An upload replaces what is there without a check, so a device that
+   * uploads at the same moment can undo it. Only this device can put its entries
+   * back then, with one more run soon after. Never reset.
+   */
+  readonly indexUploads: Signal<number> = this.#indexUploads.asReadonly();
 
   /**
    * Aggregate backup health. Answers "are my backups fine or out of date?".
@@ -274,10 +369,13 @@ export class BackupService {
     sync: SyncOptions = {},
     authRequired: string[] = [],
   ): Promise<void> {
-    this.stop();
+    // The same vault again, as after a key change: calls that wait for a run stay.
+    if (this.#vaultId === vaultId) this.#reset();
+    else this.stop();
 
     this.#vaultId = vaultId;
     this.#sync = sync;
+    this.#destinations = new Set([...backups.map(b => b.providerType), ...authRequired]);
 
     const entries: EngineEntry[] = [];
     for (const backup of backups) {
@@ -287,7 +385,7 @@ export class BackupService {
         const manifest = await this.#loadManifest(primaryDir, backup.providerType)
           ?? this.#createEmptyManifest(backup.providerType);
         entries.push({
-          engine: this.#createEngine(primaryDir, backupDir, manifest, backup.providerType),
+          ...this.#createEngine(primaryDir, backupDir, manifest, backup.providerType),
           providerType: backup.providerType,
           status: 'idle',
           lastSynced: manifest.lastSyncedAt || null,
@@ -340,6 +438,7 @@ export class BackupService {
     }
     this.#vaultId = vaultId;
     if (opts?.sync) this.#sync = opts.sync;
+    this.#destinations.add(backup.providerType);
 
     try {
       const provider = this.#storage.get(backup.providerType);
@@ -351,15 +450,23 @@ export class BackupService {
         ? this.#createEmptyManifest(backup.providerType)
         : await this.#loadManifest(primaryDir, backup.providerType)
           ?? this.#createEmptyManifest(backup.providerType);
+      const current = this.#entries();
+      const idx = current.findIndex(e => e.providerType === backup.providerType);
+      this.#retire(current[idx]);
+      // What is stored describes the folder before this one.
+      if (opts?.resetManifest) {
+        const key = this.#manifestKey(backup.providerType);
+        await this.#manifestWrites.run(() => this.#kv.del(key));
+      }
+
       const entry: EngineEntry = {
-        engine: this.#createEngine(primaryDir, backupDir, manifest, backup.providerType),
+        ...this.#createEngine(primaryDir, backupDir, manifest, backup.providerType),
+        fresh: !!opts?.resetManifest,
         providerType: backup.providerType,
         status: 'idle',
         lastSynced: manifest.lastSyncedAt || null,
       };
 
-      const current = this.#entries();
-      const idx = current.findIndex(e => e.providerType === backup.providerType);
       if (idx !== -1) {
         const updated = [...current];
         updated[idx] = entry;
@@ -411,12 +518,14 @@ export class BackupService {
   async removeEngine(providerType: string): Promise<void> {
     // Before stop() below forgets which vault this is.
     const key = this.#vaultId ? this.#manifestKey(providerType) : null;
+    this.#retire(this.#entries().find(e => e.providerType === providerType));
+    this.#destinations.delete(providerType);
     this.#entries.set(this.#entries().filter(e => e.providerType !== providerType));
     const { [providerType]: _removed, ...rest } = this.#drift();
     this.#drift.set(rest);
     this.#setReport(providerType, null);
     if (!this.#entries().length) this.stop();
-    if (key) await this.#kv.del(key);
+    if (key) await this.#manifestWrites.run(() => this.#kv.del(key));
   }
 
   /**
@@ -429,31 +538,84 @@ export class BackupService {
    * decrypted in memory has to re-read them, and nothing else can tell it the
    * bytes underneath moved.
    *
-   * One run at a time. A call made while a run is in flight starts nothing: it
-   * waits for that run and resolves with its answer. Its caller then reloads
-   * the vault if that run pulled, and stays busy — auto-lock held open — until
-   * the engines are actually done, instead of returning while they still write.
+   * One run at a time. A call made while another is going waits for it and then
+   * does its own; calls that wait and ask for the same share one run. One that
+   * still waits when the vault is locked resolves without running.
    */
   async runBackup(providerType?: string, opts: SyncRunOptions = {}): Promise<boolean> {
-    if (this.#inFlight) return this.#inFlight;
-    const run = this.#runEngines(e => !providerType || e.providerType === providerType, opts);
-    this.#inFlight = run;
-    try {
-      return await run;
-    } finally {
-      // stop() may have let go of this run already, and the next vault started its own.
-      if (this.#inFlight === run) this.#inFlight = null;
-    }
+    return this.#runs.run(runKey(providerType, opts), async () => {
+      const run = this.#runEngines(e => !providerType || e.providerType === providerType, opts);
+      this.#inFlight = run;
+      try {
+        return await run;
+      } finally {
+        // stop() may have let go of this run already, and the next vault started its own.
+        if (this.#inFlight === run) this.#inFlight = null;
+      }
+    });
   }
 
   /**
-   * Answers a mass deletion a run held back for one destination: `apply`
-   * carries the deletions into the vault (into its trash), `keep` keeps the
-   * vault's files and puts them back into the backup. Runs that destination
-   * once; resolves like `runBackup`.
+   * Answers a mass deletion a run held back for one destination. Runs that
+   * destination once; resolves like `runBackup`.
+   *
+   * For `incoming`, deletions made in the backup: `apply` carries them into the
+   * vault (into its trash), `keep` keeps the vault's files and puts them back into
+   * the backup. For `outgoing`, deletions made in the vault: `apply` deletes the
+   * documents in the backup as well, `keep` brings them back from it.
+   *
+   * Answers only for the documents the user was asked about.
    */
-  resolveHeldDeletions(providerType: string, choice: 'apply' | 'keep'): Promise<boolean> {
-    return this.runBackup(providerType, { massDeletion: choice });
+  resolveHeldDeletions(
+    providerType: string,
+    choice: 'apply' | 'keep',
+    side: DeletionSide = 'incoming',
+  ): Promise<boolean> {
+    return this.runBackup(
+      providerType,
+      side === 'outgoing' ? { outgoingDeletion: choice } : { massDeletion: choice },
+    );
+  }
+
+  /**
+   * The user confirmed deleting these documents. Call it before they are deleted:
+   * however many they are, no run will ask about them. Stored for every
+   * destination before it resolves, so it holds when the vault is locked next.
+   *
+   * Does nothing for a reader, whose deletions go nowhere, and for a local
+   * mirror, which never asks.
+   */
+  async approveDeletions(documentIds: readonly string[]): Promise<void> {
+    if (!this.#vaultId || this.#sync.readOnly || !documentIds.length) return;
+    const entries = this.#entries();
+    const vaultId = this.#vaultId;
+    const key = (type: string) => manifestKey(vaultId, type);
+    await Promise.all(
+      [...this.#destinations].filter(type => type !== 'local').map(async type => {
+        try {
+          const { engine, link } = entries.find(e => e.providerType === type) ?? {};
+          const manifest = engine?.approveDeletions(documentIds);
+          // Without an engine, as while a new sign-in is needed, and while a run from
+          // before a lock may still store what it did, only the list is changed.
+          if (manifest && link && !this.#leftovers.has(link.vaultId)) {
+            await this.#storeManifest(link, manifest);
+          } else {
+            await this.#approveStored(key(type), documentIds);
+          }
+        } catch (e) {
+          // At worst the user is asked once more.
+          console.warn(`[BackupService] Could not store confirmed deletions for "${type}":`, e);
+        }
+      }),
+    );
+  }
+
+  #approveStored(key: string, documentIds: readonly string[]): Promise<void> {
+    return this.#manifestWrites.run(async () => {
+      const stored = await this.#kv.get<BackupManifest>(key);
+      // Never synced, so there is nothing a deletion could be carried over to.
+      if (stored) await this.#kv.set(key, withApproved(stored, documentIds));
+    });
   }
 
   /**
@@ -462,8 +624,7 @@ export class BackupService {
    * `runBackup`, which keeps it to one at a time.
    */
   async #runEngines(filter: (entry: EngineEntry) => boolean, opts: SyncRunOptions): Promise<boolean> {
-    const entries = this.#entries().filter(filter);
-    if (!entries.length) return false;
+    if (opts.signal?.aborted || !this.#entries().some(filter)) return false;
 
     // Captured up front: a logout mid-run moves both on, and this run's
     // manifests still belong to the vault it started on.
@@ -472,6 +633,7 @@ export class BackupService {
     const current = () => generation === this.#generation;
 
     let changedLocally = false;
+    let uploadedIndex = false;
 
     const offline = !navigator.onLine;
 
@@ -491,13 +653,20 @@ export class BackupService {
     const toRun = this.#entries().filter(e => filter(e) && e.status === 'running');
     this.#syncing = true;
     try {
+      await this.#awaitLeftover(vaultId, current, opts.signal);
       for (const entry of toRun) {
-        if (await this.#runEngine(entry, vaultId, current, opts)) changedLocally = true;
+        if (!current()) break;
+        // Removed or replaced while it waited its turn.
+        if (!entry.engine || entry.link?.retired) continue;
+        const outcome = await this.#runEngine(entry, current, opts);
+        if (outcome.changedLocally) changedLocally = true;
+        if (outcome.uploadedIndex) uploadedIndex = true;
       }
     } finally {
       if (current()) this.#syncing = false;
     }
     if (!current()) return changedLocally;
+    if (uploadedIndex) this.#indexUploads.update(n => n + 1);
 
     // Re-probe both sides. A local-only pass would keep the *previous* remote
     // count (see `#runCheck`) — which is exactly the drift this run just
@@ -509,88 +678,141 @@ export class BackupService {
   }
 
   /**
-   * Runs one engine and records the outcome. Returns whether it wrote into the
-   * vault. `current` turns false once the vault this run started on is closed:
-   * the manifest is still saved under that vault's id, but the entries now
-   * belong to the next vault and are left alone.
+   * Runs one engine and records the outcome. `current` turns false once the
+   * vault this run started on is closed: the manifest is still saved under that
+   * vault's id, but the entries now belong to the next vault and are left alone.
+   * They are as well when the destination was removed or replaced meanwhile.
    */
   async #runEngine(
     entry: EngineEntry,
-    vaultId: string,
     current: () => boolean,
     opts: SyncRunOptions,
-  ): Promise<boolean> {
-    let changedLocally = false;
+  ): Promise<{ changedLocally: boolean; uploadedIndex: boolean }> {
+    const outcome = { changedLocally: false, uploadedIndex: false };
+    const { providerType, engine } = entry;
+    const link = entry.link!;
+    const mine = () => current() && !link.retired;
+    // Stopped by the caller, or by this service when it lets go of the engine.
+    const abort = new AbortController();
+    const signals = [opts.signal, link.abort.signal].filter(s => !!s);
+    const onAbort = () => abort.abort();
+    for (const signal of signals) {
+      if (signal.aborted) onAbort();
+      signal.addEventListener('abort', onAbort);
+    }
     try {
       // Every path reports in, and an unchanged file takes microseconds — so
       // publish at most a few times a second rather than once per file, but
       // always the final count.
       let lastPublished = 0;
-      const result = await entry.engine.sync(progress => {
+      const result = await engine.sync(progress => {
         const now = Date.now();
         if (progress.done < progress.total && now - lastPublished < PROGRESS_THROTTLE_MS) return;
         lastPublished = now;
-        if (current()) this.#updateEntry(entry.providerType, { progress });
-      }, opts);
-      const manifest = entry.engine.getManifest();
-      await this.#kv.set(manifestKey(vaultId, manifest.backupType), manifest);
+        if (mine()) this.#updateEntry(providerType, { progress });
+      }, { ...opts, signal: abort.signal });
 
-      if (result.pulled.length || result.merged.length) changedLocally = true;
-      if (!current()) return changedLocally;
-
-      // A conflict is not an error: the run completed and the vault kept its
-      // copy. But in a shared vault it means somebody's edit was replaced, so
-      // it is reported like everything else the user should know about.
-      const { trashed, rejected, held, damaged, conflicts } = result;
-      const report = !!(
-        trashed.length || rejected.length || held.length || damaged.length || conflicts.length
-      );
-      if (report) {
-        console.warn(`[BackupService] "${entry.providerType}":`, {
-          trashed,
-          rejected,
-          held,
-          damaged,
-          conflicts,
-        });
-      }
-      this.#setReport(
-        entry.providerType,
-        report
-          ? {
-              trashed: trashed.length,
-              rejected: [...rejected],
-              damaged: [...damaged],
-              held: held.length,
-              conflicts: [...conflicts],
-            }
-          : null,
-      );
-
-      if (result.errors.length) {
-        this.#updateEntry(entry.providerType, { status: 'error', progress: null });
-      } else if (rejected.length || held.length || damaged.length || conflicts.length) {
-        // Not a failure, but not in sync either: the report says why, and the
-        // last good time stays what it was.
-        this.#updateEntry(entry.providerType, { status: 'idle', progress: null });
-      } else {
-        this.#updateEntry(entry.providerType, {
-          status: 'idle',
-          progress: null,
-          lastSynced: new Date().toISOString(),
-        });
-      }
+      outcome.changedLocally = result.pulled.length > 0 || result.merged.length > 0;
+      outcome.uploadedIndex = [...result.pushed, ...result.merged].some(p => SHARED_FILES.includes(p));
+      // Left as it was by a run that changed nothing. What is stored may be newer
+      // then: a run from before a lock can still be writing it.
+      const untouched = result.exceeded || (result.aborted && !engine.deletionsCounted);
+      if (!untouched) await this.#storeManifest(link, engine.getManifest());
+      if (mine()) this.#record(providerType, engine, result, opts);
     } catch (e) {
-      if (!current()) return changedLocally;
+      if (!mine()) return outcome;
       if (e instanceof DriveAccessRevokedError) {
-        console.warn(`[BackupService] Access revoked for "${entry.providerType}":`, e.message);
-        this.#updateEntry(entry.providerType, { status: 'access-revoked', progress: null });
-        return changedLocally;
+        console.warn(`[BackupService] Access revoked for "${providerType}":`, e.message);
+        this.#updateEntry(providerType, { status: 'access-revoked', progress: null });
+        return outcome;
       }
-      console.error(`[BackupService] Backup engine error for "${entry.providerType}":`, e);
-      this.#updateEntry(entry.providerType, { status: 'error', progress: null });
+      console.error(`[BackupService] Backup engine error for "${providerType}":`, e);
+      this.#updateEntry(providerType, { status: this.#failed(providerType), progress: null });
+    } finally {
+      for (const signal of signals) signal.removeEventListener('abort', onAbort);
     }
-    return changedLocally;
+    return outcome;
+  }
+
+  /**
+   * The status after a run that did not get through. Without a connection that
+   * is no fault of the backup: 'offline' ends by itself when the network is back,
+   * 'error' would stay.
+   */
+  #failed(providerType: string): BackupStatus {
+    return needsNetwork(providerType) && !navigator.onLine ? 'offline' : 'error';
+  }
+
+  /** Publishes what a run that came to its end, or was stopped, has to say. */
+  #record(providerType: string, engine: BackupEngine, result: BackupResult, opts: SyncRunOptions): void {
+    const settle = (status: BackupStatus) => this.#updateEntry(providerType, { status, progress: null });
+    const stopped = () => settle(needsNetwork(providerType) && !navigator.onLine ? 'offline' : 'idle');
+
+    if (result.exceeded) {
+      const previous = this.#reports()[providerType] ?? EMPTY_REPORT;
+      this.#setReport(providerType, { ...previous, exceeded: result.exceeded });
+      settle('idle');
+      return;
+    }
+    const { trashed, rejected, held, heldOutgoing, damaged, conflicts, errors, aborted } = result;
+
+    if (opts.only === 'descriptor') {
+      const arrived = !errors.length && !rejected.length && (!damaged.length || result.pushed.length > 0);
+      if (aborted) stopped();
+      else settle(arrived ? 'idle' : this.#failed(providerType));
+      return;
+    }
+    // Stopped before it knew anything.
+    if (aborted && !engine.deletionsCounted) {
+      stopped();
+      return;
+    }
+
+    // A conflict is not an error: the run completed and the vault kept its
+    // copy. But in a shared vault it means somebody's edit was replaced, so
+    // it is reported like everything else the user should know about.
+    const unsettled = [rejected, held, heldOutgoing, damaged, conflicts].some(paths => paths.length > 0);
+    const report = unsettled || trashed.length > 0;
+    if (report) {
+      console.warn(`[BackupService] "${providerType}":`, {
+        trashed,
+        rejected,
+        held,
+        heldOutgoing,
+        damaged,
+        conflicts,
+      });
+    }
+    this.#setReport(
+      providerType,
+      report
+        ? {
+            trashed: trashed.length,
+            rejected: [...rejected],
+            damaged: [...damaged],
+            held: held.length,
+            heldOutgoing: heldOutgoing.length,
+            exceeded: null,
+            conflicts: [...conflicts],
+          }
+        : null,
+    );
+
+    if (aborted) {
+      stopped();
+    } else if (errors.length) {
+      settle(this.#failed(providerType));
+    } else if (unsettled) {
+      // Not a failure, but not in sync either: the report says why, and the
+      // last good time stays what it was.
+      settle('idle');
+    } else {
+      this.#updateEntry(providerType, {
+        status: 'idle',
+        progress: null,
+        lastSynced: new Date().toISOString(),
+      });
+    }
   }
 
   /**
@@ -616,8 +838,11 @@ export class BackupService {
    * This only *schedules a scan* — the scan against the manifest remains the
    * sole source of truth, so a write path that forgets to call this self-corrects
    * on the next check rather than reporting "up to date" forever.
+   *
+   * Also counts the change in `localChanges`.
    */
   scheduleFreshnessCheck(): void {
+    this.#localChanges.update(n => n + 1);
     if (!this.#entries().length) return;
     if (this.#debounceTimer) clearTimeout(this.#debounceTimer);
     this.#debounceTimer = setTimeout(() => {
@@ -690,8 +915,31 @@ export class BackupService {
     this.#checkedAt.set(new Date().toISOString());
   }
 
-  /** Stops backup state tracking. Called on logout. */
+  /**
+   * Stops backup state tracking, and the run that is going after the file it is
+   * copying. Calls that wait for a run resolve without one. Called on logout.
+   */
   stop(): void {
+    this.#reset();
+    this.#runs.drop();
+    // The run that is going keeps the old one busy; another vault does not wait for it.
+    this.#runs = new RunQueue(false);
+  }
+
+  /** Lets go of the engines and everything known about them. */
+  #reset(): void {
+    const links = this.#entries().flatMap(e => e.link ?? []);
+    for (const link of links) link.abort.abort();
+    this.#closing.abort();
+    this.#closing = new AbortController();
+    if (this.#inFlight && this.#vaultId) {
+      const earlier = this.#leftovers.get(this.#vaultId);
+      this.#leftovers.set(this.#vaultId, {
+        done: Promise.allSettled([earlier?.done, this.#inFlight]),
+        links: [...(earlier?.links ?? []), ...links],
+      });
+    }
+    this.#destinations.clear();
     this.#removeOnlineOfflineListeners();
     if (this.#debounceTimer) {
       clearTimeout(this.#debounceTimer);
@@ -703,8 +951,8 @@ export class BackupService {
     this.#checkedAt.set(null);
     this.#remoteProbePending = false;
     this.#vaultId = null;
-    // A run still going belongs to the vault being closed. It finishes on its
-    // own, but no longer guards — or reports into — whatever opens next.
+    // A run still going belongs to the vault being closed. It ends after its
+    // current file, and no longer guards — or reports into — whatever opens next.
     this.#generation++;
     this.#inFlight = null;
     this.#syncing = false;
@@ -729,10 +977,15 @@ export class BackupService {
     backupDir: FileSystemDirectoryHandle,
     manifest: BackupManifest,
     providerType: string,
-  ): BackupEngine {
+  ): { engine: BackupEngine; link: EngineLink } {
     // Taken now: a run may still be going when the next vault is open.
-    const key = this.#manifestKey(providerType);
-    return new BackupEngine(
+    const link: EngineLink = {
+      abort: new AbortController(),
+      retired: false,
+      key: this.#manifestKey(providerType),
+      vaultId: this.#vaultId!,
+    };
+    const engine = new BackupEngine(
       primaryDir,
       backupDir,
       manifest,
@@ -741,8 +994,70 @@ export class BackupService {
       this.#sync.merger,
       this.#sync.verifier,
       (task) => this.#writeLock.run(task),
-      (current) => this.#kv.set(key, current),
+      (current) => this.#storeManifest(link, current),
     );
+    return { engine, link };
+  }
+
+  /**
+   * Stores what an engine knows, unless it was let go of. One whose vault was
+   * closed and opened again meanwhile no longer hears of deletions the user
+   * confirmed since; those are in the stored manifest and stay.
+   */
+  #storeManifest(link: EngineLink, manifest: BackupManifest): Promise<void> {
+    return this.#manifestWrites.run(async () => {
+      if (link.retired) return;
+      if (link.abort.signal.aborted && this.#leftovers.has(link.vaultId)) {
+        const stored = await this.#kv.get<BackupManifest>(link.key);
+        if (stored?.approvedDeletions) manifest = withApproved(manifest, stored.approvedDeletions);
+      }
+      await this.#kv.set(link.key, manifest);
+    });
+  }
+
+  /** Lets go of one engine: its run stops, and its manifest is not stored any more. */
+  #retire(entry: EngineEntry | undefined): void {
+    if (!entry?.link) return;
+    entry.link.retired = true;
+    entry.link.abort.abort();
+  }
+
+  /**
+   * Waits for a run of this vault that was going when it was locked or its key
+   * changed, then goes on with the manifests that run left. Two runs at once would
+   * overwrite each other's, and a base that is missing uploads reads as changes of
+   * another device.
+   */
+  async #awaitLeftover(vaultId: string, current: () => boolean, signal?: AbortSignal): Promise<void> {
+    const leftover = this.#leftovers.get(vaultId);
+    if (!leftover) return;
+    const closing = this.#closing.signal;
+    let ended = false;
+    let timedOut = false;
+    await new Promise<void>(resolve => {
+      const timer = setTimeout(() => ((timedOut = true), resolve()), LEFTOVER_RUN_TIMEOUT_MS);
+      void leftover.done.then(() => {
+        ended = true;
+        clearTimeout(timer);
+        resolve();
+      });
+      for (const s of [closing, signal]) {
+        s?.addEventListener('abort', () => (clearTimeout(timer), resolve()), { once: true });
+      }
+    });
+    // Closed, or stopped by the caller: whoever runs next waits again.
+    if (!current() || (!ended && !timedOut)) return;
+    if (!ended) for (const link of leftover.links) link.retired = true;
+    this.#leftovers.delete(vaultId);
+
+    for (const { engine, providerType, fresh } of this.#entries()) {
+      if (!engine || fresh) continue;
+      const stored = await this.#kv.get<BackupManifest>(manifestKey(vaultId, providerType));
+      if (!current()) return;
+      if (!stored) continue;
+      engine.useManifest(withApproved(stored, engine.getManifest().approvedDeletions ?? []));
+      this.#updateEntry(providerType, { lastSynced: stored.lastSyncedAt || null });
+    }
   }
 
   #setReport(providerType: string, report: SyncReport | null): void {

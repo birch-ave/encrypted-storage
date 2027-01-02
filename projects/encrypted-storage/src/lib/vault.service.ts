@@ -42,6 +42,7 @@ import {
   unlistedDocuments,
   VAULT_COPIES_DIR,
 } from './recovery/vault-copies';
+import { RunQueue, runKey } from './run-queue';
 import { VaultWriteLock } from './vault-write-lock';
 import { SyncConflictHealer } from './sync/sync-conflict-healer';
 import { isExternalSyncArtifact } from './sync/external-sync';
@@ -386,7 +387,7 @@ export class VaultService {
   /**
    * Guarded vault writes currently in progress.
    *
-   * Only {@link refreshFromStorage} reads it. A refresh replaces the in-memory
+   * Read by {@link refreshFromStorage} and the reload after a sync. A refresh replaces the in-memory
    * view from disk, and doing that on top of a half-finished write would
    * discard the change being written — so a refresh that arrives mid-write
    * stands down instead. Callers mutate and persist in the same synchronous
@@ -394,6 +395,20 @@ export class VaultService {
    * time any event handler could run.
    */
   #writesInFlight = 0;
+
+  /**
+   * Set when a sync changed the vault's files during a write, so the reload had
+   * to wait for the write to end. Forgotten on logout.
+   */
+  #reloadPending = false;
+
+  /** Backup runs, each with the reload after it; see {@link runBackup}. */
+  #runs = new RunQueue<void>(undefined);
+  /**
+   * Goes up when a vault is unlocked and when it is locked, not when its key
+   * changes. What was asked for in one session must never reach the vault of another.
+   */
+  #session = 0;
 
   #setup: (() => Promise<any>)[] = [];
   #init: (() => Promise<any>)[] = [];
@@ -436,6 +451,7 @@ export class VaultService {
    * key — the previous vault's account.
    */
   #clearKeyState(): void {
+    this.#newSession();
     this.#vault = null;
     this.#masterKey.set(null);
     this.#cipher = null;
@@ -456,6 +472,15 @@ export class VaultService {
     this.#copyIsAhead = false;
     this.recoveredIndex.set(null);
     for (const provider of this.#storage.list()) provider.signOut?.();
+  }
+
+  /** Lets go of the backup runs that were asked for before, and of what they left to do. */
+  #newSession(): void {
+    this.#session++;
+    this.#reloadPending = false;
+    this.#runs.drop();
+    // One that is going keeps the old queue busy, and no other vault waits for it.
+    this.#runs = new RunQueue(undefined);
   }
 
   /** The open vault's stable id, which its backup manifests are keyed by. */
@@ -1438,7 +1463,7 @@ export class VaultService {
     // Read, change and write as one step: a sync that merges `vault.json` in
     // between would have its slots overwritten by this write, or this change
     // by its own.
-    return this.#writeLock.run(async () => {
+    return this.#counted(() => this.#writeLock.run(async () => {
       const handle = this.vault()?.dir?.handle;
       const ownerKey = this.#ownerKey;
       if (!handle || !ownerKey) throw new Error('No active vault');
@@ -1458,7 +1483,7 @@ export class VaultService {
       await this.#copyVaultInfo(handle, next);
       await this.#removeTempsOlderThan(handle, 'vault.json');
       return next;
-    });
+    }));
   }
 
   /**
@@ -2298,6 +2323,7 @@ export class VaultService {
       this.#adoptVaultInfo(resolved.info);
       await this.#adoptResolvedKey(resolved);
       this.#lockReason.set(null);
+      this.#newSession();
       // The vault is open. What follows in the app's own storage is
       // bookkeeping, and storage that is full or was evicted must not turn a
       // right passphrase into a failed unlock. Without the pin, a recipient's
@@ -2654,6 +2680,7 @@ export class VaultService {
     };
     const created: VaultInfo = { ...meta, metaSig: await signMeta(signer, meta), keys: [ownerSlot] };
 
+    this.#newSession();
     this.#rawDek = rawKey;
     this.#cipher = await VaultCipher.create(rawKey, id);
     this.#masterKey.set(this.#cipher.key('doc'));
@@ -2935,33 +2962,62 @@ export class VaultService {
    * When the run brought in another key, it runs once more: files written with
    * that key could not be checked the first time and were left out.
    *
-   * `opts.massDeletion` answers a mass deletion an earlier run held back (see
-   * `BackupService.syncReports`); pass it with the destination's `providerType`.
+   * `opts.massDeletion` and `opts.outgoingDeletion` answer a mass deletion an
+   * earlier run held back (see `BackupService.syncReports`); pass them with the
+   * destination's `providerType`.
+   *
+   * One at a time, reload included. A call made while another is going waits and
+   * then does its own work, so what the caller changed before the call is in the
+   * backup when it resolves. One that still waits when the vault is locked resolves
+   * without running.
    */
-  async runBackup(providerType?: string, opts?: SyncRunOptions): Promise<void> {
-    const keyId = this.#vault?.keyId;
-    await this.#runBackupOnce(providerType, opts);
-    if (keyId && this.#vault && this.#vault.keyId !== keyId) await this.#runBackupOnce(providerType, opts);
+  runBackup(providerType?: string, opts: SyncRunOptions = {}): Promise<void> {
+    const session = this.#session;
+    return this.#runs.run(runKey(providerType, opts), async () => {
+      const keyId = this.#vault?.keyId;
+      await this.#runBackupOnce(session, providerType, opts);
+      if (session !== this.#session) return;
+      if (keyId && this.#vault && this.#vault.keyId !== keyId) {
+        await this.#runBackupOnce(session, providerType, opts);
+      }
+    });
   }
 
-  async #runBackupOnce(providerType?: string, opts?: SyncRunOptions): Promise<void> {
+  async #runBackupOnce(session: number, providerType?: string, opts?: SyncRunOptions): Promise<void> {
     const pulled = await this.#backup.runBackup(providerType, opts);
+    // A run that finishes after logout must not rebuild the vault it was cleared
+    // of, nor read into the one that is open now.
+    if (session !== this.#session) return;
 
     const handle = this.vault()?.dir?.handle;
-    // A run that finishes after logout must not rebuild the vault it was
-    // cleared of; a write in flight must not be read over the top of.
-    if (pulled && handle && this.#masterKey() && this.#writesInFlight === 0) {
-      try {
-        await this.#reloadFromDisk(handle);
-        return;
-      } catch (e) {
-        // The backup itself succeeded, so this must not surface as a failed
-        // run. Fall through to the slot read; the next unlock or foreground
-        // refresh picks the pulled files up.
-        console.warn('[VaultService] Could not reload the vault after a sync:', e);
+    if (pulled && handle && this.#masterKey()) {
+      // A write in flight must not be read over the top of. The reload follows it.
+      if (this.#writesInFlight > 0) {
+        this.#reloadPending = true;
+      } else {
+        try {
+          await this.#reloadFromDisk(handle);
+          return;
+        } catch (e) {
+          // The backup itself succeeded, so this must not surface as a failed
+          // run. Fall through to the slot read; the next unlock or foreground
+          // refresh picks the pulled files up.
+          console.warn('[VaultService] Could not reload the vault after a sync:', e);
+        }
       }
     }
     await this.#refreshKeySlots();
+  }
+
+  /** The reload a write held up, once no write is left. Another write holds it up again. */
+  async #reloadIfPending(): Promise<void> {
+    const handle = this.vault()?.dir?.handle;
+    if (!this.#reloadPending || this.#writesInFlight > 0 || !handle || !this.#masterKey()) return;
+    try {
+      await this.#reloadFromDisk(handle);
+    } catch (e) {
+      console.warn('[VaultService] Could not reload the vault after a sync:', e);
+    }
   }
 
   /** Reloads the key slots from disk. Silent on failure — this is display state. */
@@ -3682,8 +3738,7 @@ export class VaultService {
    */
   async writeEncrypted<T>(file: string, data: T): Promise<void> {
     this.#assertWritable();
-    this.#writesInFlight++;
-    try {
+    return this.#counted(async () => {
       const cipher = this.#requireCipher();
       const dir = this.vault()!.dir!.handle;
       const mine = await cipher.sealJson(purposeOfFile(file), file, data);
@@ -3705,31 +3760,32 @@ export class VaultService {
       // be without what the other added.
       await (isIndex ? this.#writeLock.run(write) : write());
       await this.#removeStaleTemps(file);
+    });
+  }
+
+  /** Runs a write that no reload may read over the top of. */
+  async #counted<T>(write: () => Promise<T>): Promise<T> {
+    this.#writesInFlight++;
+    try {
+      return await write();
     } finally {
       this.#writesInFlight--;
+      // In a task of its own. The init hooks a reload runs may wait for the writes
+      // of the app, which would then wait for the reload.
+      if (this.#reloadPending && !this.#writesInFlight) setTimeout(() => void this.#reloadIfPending());
     }
   }
 
   /** Writes raw binary parts to a file handle. Truncates leftover bytes for Android compatibility. */
   async writeBinary(handle: FileSystemFileHandle, parts: BlobPart[]) {
     this.#assertWritable();
-    this.#writesInFlight++;
-    try {
-      return await this.#writeBinaryRaw(handle, parts);
-    } finally {
-      this.#writesInFlight--;
-    }
+    return this.#counted(() => this.#writeBinaryRaw(handle, parts));
   }
 
   /** Serializes an object to JSON and writes it to a file handle. Truncates leftover bytes for Android compatibility. */
   async writeJson(handle: FileSystemFileHandle, obj: any) {
     this.#assertWritable();
-    this.#writesInFlight++;
-    try {
-      return await this.#writeJsonRaw(handle, obj);
-    } finally {
-      this.#writesInFlight--;
-    }
+    return this.#counted(() => this.#writeJsonRaw(handle, obj));
   }
 
   /**
@@ -3870,6 +3926,7 @@ export class VaultService {
    * a reader ever receives anything.
    */
   async #reloadFromDisk(handle: FileSystemDirectoryHandle): Promise<void> {
+    this.#reloadPending = false;
     const refreshed = await this.readVaultInfo(handle);
     if (refreshed && this.#vault && this.#ownerKey) {
       try {

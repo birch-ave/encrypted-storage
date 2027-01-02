@@ -196,7 +196,9 @@ export type {
   BackupFreshness,
   FreshnessState,
   FileInfo,
+  DeletionSide,
   MassDeletionChoice,
+  RunSize,
   SyncRunOptions,
 } from './lib/backup/backup.types';
 export {

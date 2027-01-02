@@ -48,7 +48,25 @@ export interface BackupManifest {
    * Kept across runs, so the answer holds when a run ends before the index.
    */
   revive?: string[];
+  /** Deletions carried over in the last 24 hours ({@link RECENT_DELETIONS_MS}), without confirmed ones. */
+  recentDeletions?: { at: number; count: number; side: DeletionSide }[];
+  /** Document ids whose deletion the user confirmed and that is not carried out yet. */
+  approvedDeletions?: string[];
+  /**
+   * Document ids of the last hold, by direction: what an answer applies to. A
+   * direction stays held while one of them is still waiting to be deleted.
+   */
+  heldDeletions?: Partial<Record<DeletionSide, string[]>>;
+  /**
+   * Documents deleted here that the user wants back (`outgoingDeletion: 'keep'`),
+   * with the `deletedAt` seen at the answer. A later one means the document was
+   * deleted again since.
+   */
+  bringBack?: { id: string; deletedAt: string }[];
 }
+
+/** Which way a deletion travels: from the backup into the vault, or from the vault to the backup. */
+export type DeletionSide = 'incoming' | 'outgoing';
 
 export interface BackupFileEntry {
   /** SHA-256 hash of the file content at last successful backup. */
@@ -131,6 +149,23 @@ export interface BackupResult {
    * the user: `SyncRunOptions.massDeletion`.
    */
   held: string[];
+  /**
+   * Deletions made in the vault that the run did not carry to the backup,
+   * because there were too many that nobody confirmed. They wait for the user:
+   * `SyncRunOptions.outgoingDeletion`. Also documents the user wanted back
+   * whose file could not be fetched from the backup.
+   */
+  heldOutgoing: string[];
+  /** What the run would have copied, when that was over `SyncRunOptions.limit`. Nothing was changed then. */
+  exceeded: RunSize | null;
+  /** True when `SyncRunOptions.signal` stopped the run before its end. */
+  aborted: boolean;
+}
+
+/** How much a run copies, in both directions together. */
+export interface RunSize {
+  files: number;
+  bytes: number;
 }
 
 /**
@@ -147,7 +182,26 @@ export interface BackupResult {
 export type MassDeletionChoice = 'hold' | 'apply' | 'keep';
 
 export interface SyncRunOptions {
+  /** Answers a held deletion that was made in the backup. */
   massDeletion?: MassDeletionChoice;
+  /**
+   * Answers a held deletion that was made in the vault: `apply` deletes the
+   * documents in the backup too, `keep` brings them back from it. Default `hold`.
+   */
+  outgoingDeletion?: MassDeletionChoice;
+  /**
+   * The most a run may copy. One that would copy more changes nothing, on
+   * neither side, and says how much it is in `BackupResult.exceeded`. Judged from
+   * size and time alone, so the numbers can be too high, never too low.
+   */
+  limit?: RunSize;
+  /** Stops the run after the file it is copying. The next run carries on with the rest. */
+  signal?: AbortSignal;
+  /**
+   * `descriptor`: bring `vault.json` up to date and nothing else. For a change
+   * of who has access, which must not wait behind everything else. Has no limit.
+   */
+  only?: 'descriptor';
 }
 
 /**
@@ -175,6 +229,9 @@ export function isMassDeletion(count: number, vaultFiles: number): boolean {
   if (count >= MASS_DELETION_MIN_FILES) return true;
   return count >= 2 && count * 2 >= vaultFiles;
 }
+
+/** How long a deletion that was carried over counts towards the next mass deletion. */
+export const RECENT_DELETIONS_MS = 24 * 60 * 60 * 1000;
 
 /** Which copy of the vault an individual piece of drift was found on. */
 export type DriftSide = 'local' | 'remote';

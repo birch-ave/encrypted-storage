@@ -39,7 +39,7 @@ The backup engine uses a **three-way merge** based on SHA-256 hashes stored in a
 | unchanged | changed | known | Verify, then pull to primary (index files: merge) |
 | new file | missing | none | Push to backup |
 | missing | new file | none | Verify, then pull to primary |
-| deleted | present | known | Delete from backup |
+| deleted | present | known | Delete from backup (ten or more wait for the user) |
 | present | deleted | known | Move to the vault's trash (a mass deletion waits for the user; an index file is put back) |
 | both changed | both changed | known | Smart merge |
 
@@ -48,9 +48,16 @@ The backup engine uses a **three-way merge** based on SHA-256 hashes stored in a
 - **Verified before applied.** Every backup copy passes `VaultFileVerifier` first: `docs/<id>.enc` and the other `*.enc` files must decrypt as that file of this vault, and `vault.json` must carry the owner's signature under the owner key this device trusts. Anything else, including a file a vault never holds, is reported in `BackupResult.rejected` and changes neither side.
 - **Index files are always merged.** `manifest.enc`, `assets.enc` and `vault.json` are merged even when only the backup changed, so an old copy put back into the backup (a rollback) can neither remove an entry nor undo a deletion; the vault keeps its copy and the backup gets it back. The merger returns an input unchanged when it already holds the union, so devices don't re-upload the index to each other.
 - **Local trash.** A file the backup deleted, or a document it replaced, is moved into `.lox-trash/<run>/` in the vault, not deleted, and kept for 30 days (`TRASH_RETENTION_MS`). The dot keeps it out of every backup.
-- **Mass deletions wait.** Ten or more deletions at once, or half the vault, are held (`BackupResult.held`) until the user answers with `SyncRunOptions.massDeletion`: `apply` carries them over (into the trash), `keep` restores the backup from the vault.
+- **Mass deletions wait.** Ten or more deletions made in the backup, or half the vault, are held (`BackupResult.held`) until the user answers with `SyncRunOptions.massDeletion`: `apply` carries them over (into the trash), `keep` restores the backup from the vault. Ten or more made in the vault are held as well (`heldOutgoing`, answered with `outgoingDeletion`): `apply` deletes them in the backup, `keep` brings them back from it. Deletions carried over in the last 24 hours count too, so many small portions add up. A hold stays until it is answered, and an answer is only for the documents the user was asked about.
+- **The index goes first.** A run handles `vault.json`, then the files to copy, then the indexes, then the deletions. Nothing is deleted on either side unless the index that proves it got through. While a deletion is held, the indexes and every other deletion wait; documents still sync. Until the answer, a restore from the backup lists documents added since under a made-up name, so tell the user that a question is waiting.
 
 `BackupService.syncReports` exposes what each destination's last run trashed, rejected and held; `needsAttention` is true while a held deletion or a rejected file waits.
+
+**Deletions the user already confirmed** are not asked about again when the app names them first:
+
+```typescript
+await this.#backup.approveDeletions(ids); // before the documents are deleted
+```
 
 **Smart merge for structured files** (`manifest.enc`, `assets.enc`): The engine decrypts both versions, unions items by ID with latest-wins on `updatedAt`, and re-encrypts. Two devices adding different documents offline will auto-merge on reconnect — no user intervention needed. Whatever else an app keeps in these files is carried over too: any list of records with an `id` is unioned the same way, and a key only one side has is kept. For another value that differs, every device settles on the same one, but not necessarily the latest; keep such values as records with an `id` and `updatedAt` if the latest must win. Records are deleted by setting `deletedAt`; a record or key that is just left out comes back from the other side.
 
@@ -60,7 +67,19 @@ The backup engine uses a **three-way merge** based on SHA-256 hashes stored in a
 
 **Never synced**: the cloud token files (`gdrive-token.enc`, `dropbox-token.enc`, `onedrive-token.enc`) and `.lox-trash/`.
 
-**When it runs.** Only when the app calls `VaultService.runBackup()`; there is no timer. After an unlock and after writes the library checks how far each backup is behind, and `BackupService.freshness` reports it.
+**When it runs.** Only when the app calls `VaultService.runBackup()`; there is no timer. After an unlock and after writes the library checks how far each backup is behind, and `BackupService.freshness` reports it. Runs never overlap: a call made during another waits and then does its own work, and one that still waits when the vault is locked resolves without running.
+
+**Runs the user did not start.** An app that starts runs by itself can keep them from surprising anyone:
+
+```typescript
+await this.#vault.runBackup('google', {
+  limit: { files: 50, bytes: 100_000_000 }, // over it, nothing changes: SyncReport.exceeded has the numbers
+  signal: controller.signal,                // stops after the file being copied; the next run goes on
+});
+await this.#vault.runBackup('google', { only: 'descriptor' }); // vault.json alone, after an invite or a revocation
+```
+
+`BackupService.localChanges` goes up with every change the app makes to the vault, so an `effect` on it can schedule the next run. `indexUploads` goes up when a run uploaded an index or `vault.json`. An upload replaces the backup's copy without a check, so two devices that upload at the same moment can overwrite each other, and only the device whose entries are missing can put them back: let one more run follow soon after.
 
 ## Features
 
@@ -344,7 +363,8 @@ Vaults on this device are listed with `listVaults()` (a method, not a signal).
 | `freshness` | `Signal<BackupFreshness>` | Whether the backups are up to date, and since when they are not |
 | `providerStates` | `Signal<ProviderBackupState[]>` | Status and last backup time per destination |
 | `isBackingUp`, `backupProgress` | `Signal<boolean>`, `Signal<number \| null>` | The run in progress |
-| `syncReports`, `needsAttention` | `Signal<Record<string, SyncReport>>`, `Signal<boolean>` | What the last run trashed, rejected or held back |
+| `syncReports`, `needsAttention` | `Signal<Record<string, SyncReport>>`, `Signal<boolean>` | What the last run trashed, rejected, held back, or did not start because of its limit |
+| `localChanges`, `indexUploads` | `Signal<number>` | Counters that go up with a change of the vault, and with an uploaded index |
 | `isOffline` | `Signal<boolean>` | Connectivity |
 
 ## Storage providers
